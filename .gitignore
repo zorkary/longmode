@@ -1,0 +1,27 @@
+# User-supplied guest images, virtual disks, snapshots, and generated assets
+images/
+disks/
+snapshots/
+captures/
+tmp/
+*.iso
+*.ISO
+*.raw
+*.raw.gz
+*.raw.br
+*.tosnap
+*.tosnap.gz
+*.tosnap.br
+*.mp4
+*.webm
+*.png
+*.ppm
+*.cpuprofile
+*.sock
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+node_modules/
+.env
+.env.*

@@ -1,0 +1,106 @@
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #111;
+  color: #ddd;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+.shell {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+button {
+  background: #222;
+  color: #eee;
+  border: 1px solid #444;
+  padding: 5px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: #333;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.status {
+  color: #9f9;
+}
+
+.stage {
+  display: flex;
+  justify-content: center;
+  background: #000;
+  border: 1px solid #333;
+}
+
+#screen {
+  display: block;
+  width: 100%;
+  max-width: 640px;
+  aspect-ratio: 4 / 3;
+  height: auto;
+  image-rendering: pixelated;
+  outline: none;
+  cursor: crosshair;
+}
+
+#screen:focus {
+  box-shadow: 0 0 0 2px #58a6ff;
+}
+
+.telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: #aaa;
+}
+
+.mono {
+  word-break: break-word;
+}
+
+.error {
+  margin: 4px 0 0;
+  padding: 8px;
+  background: #2b0f0f;
+  border: 1px solid #a33;
+  color: #fcc;
+  white-space: pre-wrap;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.hidden {
+  display: none;
+}

@@ -1,0 +1,431 @@
+/**
+ * Pure-JS ES Module Web Worker wrapping TempleMachine.
+ *
+ * Strict CSP compatible: no eval, no new Function, no WebAssembly, zero external deps.
+ * Uses a bounded 2-buffer transferable RGBA frame pool so frame transfer is
+ * zero-copy and never builds an unbounded queue.
+ */
+
+import { TempleMachine } from '../core/machine.js';
+import { VGA_WIDTH, VGA_HEIGHT } from '../core/devices/vga.js';
+import { ChunkedCowDisk } from '../core/devices/chunked-disk.js';
+
+const FRAME_BYTES = VGA_WIDTH * VGA_HEIGHT * 4;
+const MAX_WALL_SLICE_MS = 12; // Keep Worker message queue responsive even during guest busy loops
+const MAX_VIRTUAL_CATCHUP_MS = 50;
+const STATS_INTERVAL_MS = 500;
+
+let vm = null;
+let running = false;
+let disposed = false;
+let awaitingDisk = false;
+let workerGen = 1;
+let loopTimer = null;
+let yieldPending = false;
+let workerSlowdown = 1; // 1 = unthrottled; >1 = benchmark duty-cycle slowdown (e.g. 4 = 4x slower Worker CPU)
+
+// Zero-delay macrotask yield channel avoids HTML5 setTimeout(0) 4ms clamping
+// while still yielding to self.onmessage between slices so pause/dispose/keys remain responsive.
+const yieldChannel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+if (yieldChannel) {
+  yieldChannel.port1.onmessage = () => {
+    if (!yieldPending) return;
+    yieldPending = false;
+    tick();
+  };
+}
+
+// Bounded transferable frame buffer pool (2 buffers max)
+let framePool = [new ArrayBuffer(FRAME_BYTES), new ArrayBuffer(FRAME_BYTES)];
+let lastPostedFrameVersion = -1;
+let lastPostedGuestFlushes = -1;
+let lastFramePostWallMs = 0;
+let framesSentInWindow = 0;
+
+// Real-time pacing & performance counters
+let lastWallMs = 0;
+let virtualCarryNs = 0;
+let lastStatsWallMs = 0;
+let lastStatsInstr = 0;
+let lastStatsGuestFlushes = 0;
+let lastStatsVirtualNs = 0;
+let lastStatsActiveNs = 0;
+let lastStatsHaltedNs = 0;
+let wallBusyMsInWindow = 0;
+
+// Keyboard-to-frame latency tracking
+let pendingKeySentAt = 0;
+let pendingKeyVgaVersion = -1;
+let lastKeyLatencyMs = null;
+
+function postError(err) {
+  stopLoop();
+  self.postMessage({
+    type: 'error',
+    message: err?.message || String(err),
+    diagnostic: err?.diagnostic || null,
+  });
+}
+
+function maybeSendFrame(force = false) {
+  if (!vm || disposed) return false;
+  const guestFlushed = vm.vga.guestFrameFlushes !== lastPostedGuestFlushes;
+  if (!force && !guestFlushed && vm.vga.frameVersion === lastPostedFrameVersion) return false;
+  const now = performance.now();
+  // Immediately ship newly completed guest frame flushes (eliminates up to 16ms presentation lag);
+  // keep 60 Hz pacing for intermediate partial writes.
+  if (!force && !guestFlushed && (now - lastFramePostWallMs) < 16) return false;
+  if (framePool.length === 0) return false; // bounded backpressure: wait for host to return a buffer
+
+  const buf = framePool.pop();
+  const out = new Uint8ClampedArray(buf);
+  vm.vga.renderRgba(out);
+  lastPostedFrameVersion = vm.vga.frameVersion;
+  lastPostedGuestFlushes = vm.vga.guestFrameFlushes;
+  lastFramePostWallMs = now;
+  framesSentInWindow++;
+
+  let keyLatencyMs = null;
+  if (pendingKeySentAt > 0 && vm.vga.frameVersion > pendingKeyVgaVersion) {
+    keyLatencyMs = Math.max(0, performance.now() - pendingKeySentAt);
+    lastKeyLatencyMs = keyLatencyMs;
+    pendingKeySentAt = 0;
+  }
+
+  self.postMessage(
+    {
+      type: 'frame',
+      buffer: buf,
+      width: VGA_WIDTH,
+      height: VGA_HEIGHT,
+      frameVersion: vm.vga.frameVersion,
+      vgaWrites: vm.vga.writeCount,
+      keyLatencyMs,
+    },
+    [buf],
+  );
+  return true;
+}
+
+function maybeSendStats(nowMs) {
+  if (!vm || disposed) return;
+  const dtMs = nowMs - lastStatsWallMs;
+  if (dtMs < STATS_INTERVAL_MS) return;
+
+  const st = vm.getStats();
+  const dtSec = dtMs / 1000;
+  const dInstr = st.instructionsExecuted - lastStatsInstr;
+  const dGuestFlushes = st.guestFrameFlushes - lastStatsGuestFlushes;
+  const dVirtMs = (vm.virtualTimeNs - lastStatsVirtualNs) / 1e6;
+  const dActiveMs = (vm.activeTimeNs - lastStatsActiveNs) / 1e6;
+  const dHaltedMs = (vm.haltedTimeNs - lastStatsHaltedNs) / 1e6;
+  const canvasFps = framesSentInWindow / dtSec;
+  const guestFps = dGuestFlushes / dtSec;
+  const workerCpuPct = Math.min(100, (wallBusyMsInWindow / dtMs) * 100);
+
+  self.postMessage({
+    type: 'stats',
+    ips: dInstr / dtSec,
+    fps: guestFps,
+    canvasFps,
+    virtualTimeRatio: dVirtMs / dtMs,
+    workerCpuPct,
+    activeMsInWindow: dActiveMs,
+    haltedMsInWindow: dHaltedMs,
+    lastKeyLatencyMs,
+    ...st,
+  });
+
+  lastStatsWallMs = nowMs;
+  lastStatsInstr = st.instructionsExecuted;
+  lastStatsGuestFlushes = st.guestFrameFlushes;
+  lastStatsVirtualNs = vm.virtualTimeNs;
+  lastStatsActiveNs = vm.activeTimeNs;
+  lastStatsHaltedNs = vm.haltedTimeNs;
+  framesSentInWindow = 0;
+  wallBusyMsInWindow = 0;
+}
+
+function scheduleNext(delayMs) {
+  if (!running || disposed) return;
+  if (delayMs === 0 && yieldChannel) {
+    if (!yieldPending) {
+      yieldPending = true;
+      yieldChannel.port2.postMessage(null);
+    }
+    return;
+  }
+  loopTimer = setTimeout(tick, delayMs);
+}
+
+function wakeOnInput() {
+  if (!running || disposed || awaitingDisk || workerSlowdown > 1) return;
+  if (loopTimer !== null) {
+    clearTimeout(loopTimer);
+    loopTimer = null;
+    scheduleNext(0);
+  }
+}
+
+function tick() {
+  loopTimer = null;
+  if (!running || !vm || disposed || awaitingDisk) return;
+
+  const sliceStart = performance.now();
+  const wallDeltaMs = Math.min(MAX_VIRTUAL_CATCHUP_MS, Math.max(0, sliceStart - lastWallMs));
+  lastWallMs = sliceStart;
+  virtualCarryNs = Math.min(MAX_VIRTUAL_CATCHUP_MS * 1e6, virtualCarryNs + wallDeltaMs * 1e6);
+  const sliceBudgetMs = workerSlowdown > 1 ? 8 : MAX_WALL_SLICE_MS;
+
+  try {
+    let pendingChunk = -1;
+    while (virtualCarryNs >= 1000 && (performance.now() - sliceStart) < sliceBudgetMs) {
+      const beforeVirt = vm.virtualTimeNs;
+      const res = vm.run({
+        maxInstructions: workerSlowdown > 1 ? 30_000 : 150_000,
+        maxVirtualNs: virtualCarryNs,
+        stopOnUnwakeableHlt: false,
+      });
+      const consumed = vm.virtualTimeNs - beforeVirt;
+      virtualCarryNs = Math.max(0, virtualCarryNs - consumed);
+      if (res.pendingDiskChunk >= 0) {
+        pendingChunk = res.pendingDiskChunk;
+        break;
+      }
+      if (consumed === 0) break;
+    }
+
+    maybeSendFrame(false);
+    const sliceEnd = performance.now();
+    const busyMs = sliceEnd - sliceStart;
+    wallBusyMsInWindow += busyMs;
+    maybeSendStats(sliceEnd);
+
+    if (pendingChunk >= 0) {
+      awaitingDisk = true;
+      const gen = workerGen;
+      vm.fulfillPendingDiskRead().then(
+        () => {
+          if (disposed || gen !== workerGen) return;
+          awaitingDisk = false;
+          if (running && !disposed) {
+            lastWallMs = performance.now();
+            scheduleNext(0);
+          }
+        },
+        (err) => {
+          if (disposed || gen !== workerGen) return;
+          awaitingDisk = false;
+          postError(err);
+        },
+      );
+      return;
+    }
+
+    // If virtual time caught up, sleep politely without slowing the guest clock or missing wakeups.
+    // If benchmark workerSlowdown > 1 is enabled (because Chromium CDP CPU throttling does not
+    // throttle Dedicated Web Workers), sleep (workerSlowdown - 1) * busyMs for a true 1/N duty cycle.
+    let delay = 0;
+    if (virtualCarryNs < 1_000_000) {
+      if (vm.cpu.halted) {
+        const nextTickMs = Math.max(1, (vm.pit.getNextIrq0TimeNs() - vm.virtualTimeNs) / 1e6);
+        delay = Math.min(8, Math.max(1, Math.floor(nextTickMs)));
+      } else {
+        delay = 4;
+      }
+    }
+    if (workerSlowdown > 1) {
+      const throttleSleepMs = Math.max(1, Math.round(busyMs * (workerSlowdown - 1)));
+      delay = Math.max(delay, throttleSleepMs);
+    }
+    scheduleNext(delay);
+  } catch (err) {
+    postError(err);
+  }
+}
+
+function startLoop() {
+  if (!vm || disposed || running) return;
+  running = true;
+  const now = performance.now();
+  lastWallMs = now;
+  lastStatsWallMs = now;
+  lastStatsInstr = vm.cpu.instructionsExecuted;
+  lastStatsGuestFlushes = vm.vga.guestFrameFlushes;
+  lastStatsVirtualNs = vm.virtualTimeNs;
+  lastStatsActiveNs = vm.activeTimeNs;
+  lastStatsHaltedNs = vm.haltedTimeNs;
+  framesSentInWindow = 0;
+  wallBusyMsInWindow = 0;
+  scheduleNext(0);
+}
+
+function stopLoop() {
+  running = false;
+  yieldPending = false;
+  if (loopTimer !== null) {
+    clearTimeout(loopTimer);
+    loopTimer = null;
+  }
+}
+
+self.onmessage = async (event) => {
+  const msg = event.data;
+  if (!msg || typeof msg.type !== 'string') return;
+
+  try {
+    switch (msg.type) {
+      case 'init': {
+        workerGen = ((workerGen + 1) >>> 0) || 1;
+        awaitingDisk = false;
+        stopLoop();
+        disposed = false;
+        const reqSlowdown = Number(msg.workerSlowdown);
+        workerSlowdown = Number.isFinite(reqSlowdown) && reqSlowdown >= 1 && reqSlowdown <= 16 ? reqSlowdown : 1;
+        if (framePool.length === 0) {
+          framePool = [new ArrayBuffer(FRAME_BYTES), new ArrayBuffer(FRAME_BYTES)];
+        }
+        vm = new TempleMachine({
+          deterministic: Boolean(msg.deterministic),
+          onBridgeMessage: (text) => {
+            self.postMessage({ type: 'bridge', message: text });
+          },
+          onSpeakerChange: (st) => {
+            self.postMessage({ type: 'speaker', enabled: st.enabled, hz: st.hz });
+          },
+          onSystemReset: () => {
+            if (!vm || disposed) return;
+            const wasRunning = running;
+            workerGen = ((workerGen + 1) >>> 0) || 1;
+            awaitingDisk = false;
+            stopLoop();
+            const gen = workerGen;
+            vm.restoreFromLoadedSnapshot().then(() => {
+              if (disposed || gen !== workerGen || !vm) return;
+              virtualCarryNs = 0;
+              lastPostedFrameVersion = -1;
+              lastPostedGuestFlushes = -1;
+              maybeSendFrame(true);
+              if (wasRunning) startLoop();
+            }, postError);
+          },
+        });
+        const snapBytes = new Uint8Array(msg.snapshot);
+        let diskBackend = null;
+        if (msg.diskManifest) {
+          diskBackend = new ChunkedCowDisk({
+            manifest: msg.diskManifest,
+            baseUrl: msg.diskBaseUrl || '/snapshots/disk-chunks',
+            maxCacheBytes: msg.maxDiskCacheBytes || (16 * 1024 * 1024),
+            readAhead: msg.diskReadAhead ?? 1,
+          });
+        } else if (msg.disk) {
+          diskBackend = new Uint8Array(msg.disk);
+        }
+        const initInfo = await vm.init(snapBytes, diskBackend, { verifyHash: true });
+        lastPostedFrameVersion = -1;
+        lastPostedGuestFlushes = -1;
+        self.postMessage({
+          type: 'ready',
+          header: {
+            guest: initInfo.header.guest,
+            ramSize: initInfo.header.ramSize,
+            formatVersion: initInfo.header.formatVersion,
+          },
+          initTiming: {
+            parseMs: initInfo.parseMs,
+            restoreMs: initInfo.restoreMs,
+            totalMs: initInfo.totalMs,
+          },
+        });
+        maybeSendFrame(true);
+        if (msg.autoStart !== false) startLoop();
+        break;
+      }
+
+      case 'pause':
+        stopLoop();
+        self.postMessage({ type: 'paused' });
+        break;
+
+      case 'resume':
+        startLoop();
+        self.postMessage({ type: 'resumed' });
+        break;
+
+      case 'reset':
+        if (vm) {
+          const wasRunning = running;
+          workerGen = ((workerGen + 1) >>> 0) || 1;
+          awaitingDisk = false;
+          stopLoop();
+          const gen = workerGen;
+          await vm.restoreFromLoadedSnapshot();
+          if (disposed || gen !== workerGen || !vm) break;
+          virtualCarryNs = 0;
+          lastPostedFrameVersion = -1;
+          lastPostedGuestFlushes = -1;
+          maybeSendFrame(true);
+          if (wasRunning) startLoop();
+          self.postMessage({ type: 'resetDone' });
+        }
+        break;
+
+      case 'keyDown':
+        if (vm) {
+          pendingKeySentAt = performance.now();
+          pendingKeyVgaVersion = vm.vga.frameVersion;
+          vm.keyDown(msg.code);
+          wakeOnInput();
+        }
+        break;
+
+      case 'keyUp':
+        if (vm) { vm.keyUp(msg.code); wakeOnInput(); }
+        break;
+
+      case 'releaseAllKeys':
+        if (vm) { vm.releaseAllKeys(); wakeOnInput(); }
+        break;
+
+      case 'mouseMove':
+        if (vm) { vm.mouseMove(msg.dx | 0, msg.dy | 0, (msg.wheel || 0) | 0); wakeOnInput(); }
+        break;
+
+      case 'mouseButton':
+        if (vm) { vm.mouseButton(msg.button | 0, Boolean(msg.pressed)); wakeOnInput(); }
+        break;
+
+      case 'pushBridgeData':
+        if (vm) {
+          const res = vm.pushBridgeData(String(msg.text ?? ''));
+          self.postMessage({ type: 'bridgeQueued', ...res });
+        }
+        break;
+
+      case 'returnFrameBuffer':
+        if (msg.buffer instanceof ArrayBuffer && msg.buffer.byteLength === FRAME_BYTES && framePool.length < 2) {
+          framePool.push(msg.buffer);
+        }
+        break;
+
+      case 'dispose':
+        workerGen = ((workerGen + 1) >>> 0) || 1;
+        awaitingDisk = false;
+        stopLoop();
+        disposed = true;
+        if (vm) {
+          vm.dispose();
+          vm = null;
+        }
+        framePool = [];
+        self.postMessage({ type: 'disposed' });
+        break;
+
+      default:
+        break;
+    }
+  } catch (err) {
+    postError(err);
+  }
+};

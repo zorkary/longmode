@@ -1,0 +1,25 @@
+{
+  "name": "longmode",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Clean-room pure-JavaScript x86-64 emulator for running TempleOS V5.03 in a browser Web Worker from a user-supplied post-boot snapshot",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "serve": "node browser/server.mjs",
+    "verify:iso": "node tools/verify-iso.mjs",
+    "qemu:install": "node tools/qemu-install.mjs install 128",
+    "qemu:capture:256m": "node tools/qemu-capture.mjs capture --ram-mb 256",
+    "qemu:capture:512m": "node tools/qemu-capture.mjs capture --ram-mb 512",
+    "pack:snapshot:256m": "node tools/pack-snapshot.mjs --ram-mb 256",
+    "pack:snapshot:512m": "node tools/pack-snapshot.mjs --ram-mb 512",
+    "pack:chunks": "node tools/pack-disk-chunks.mjs",
+    "run:headless": "node tools/run-headless.mjs",
+    "verify:guest": "node tools/verify-guest.mjs",
+    "bench:browser": "node tools/bench-browser.mjs --tag local --bridge"
+  }
+}

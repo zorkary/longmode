@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>longmode - TempleOS V5.03 (Pure JS)</title>
+  <link rel="stylesheet" href="/browser/styles.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="bar">
+      <div class="controls">
+        <button id="btn-toggle" type="button" disabled>Pause</button>
+        <button id="btn-reset" type="button" disabled>Reset</button>
+        <button id="btn-dispose" type="button" disabled>Dispose</button>
+        <button id="btn-pointer" type="button" disabled>Lock Mouse</button>
+      </div>
+      <div id="status" class="status">Loading snapshot...</div>
+    </header>
+
+    <section class="stage">
+      <canvas id="screen" width="640" height="480" tabindex="0" aria-label="TempleOS 640x480 display"></canvas>
+    </section>
+
+    <footer class="telemetry">
+      <div id="stats-line" class="mono">waiting for worker...</div>
+      <div id="speaker-line" class="mono">speaker: off</div>
+      <div id="bridge-line" class="mono">bridge: idle</div>
+      <pre id="error-box" class="error hidden"></pre>
+    </footer>
+  </main>
+  <script type="module" src="/browser/main.js"></script>
+</body>
+</html>
