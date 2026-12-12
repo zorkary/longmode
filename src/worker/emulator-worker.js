@@ -6,6 +6,7 @@
  * zero-copy and never builds an unbounded queue.
  */
 
+import { sharedPageReader } from '../core/snapshot-pages.js';
 import { TempleMachine } from '../core/machine.js';
 import { VGA_WIDTH, VGA_HEIGHT } from '../core/devices/vga.js';
 import { ChunkedCowDisk } from '../core/devices/chunked-disk.js';
@@ -14,6 +15,9 @@ const FRAME_BYTES = VGA_WIDTH * VGA_HEIGHT * 4;
 const MAX_WALL_SLICE_MS = 12; // Keep Worker message queue responsive even during guest busy loops
 const MAX_VIRTUAL_CATCHUP_MS = 50;
 const STATS_INTERVAL_MS = 500;
+const BRIDGE_MAX_MSGS_PER_SEC = 64;
+const BRIDGE_MAX_MSG_CHARS = 4096;
+const SPEAKER_MAX_MSGS_PER_SEC = 64;
 
 let vm = null;
 let running = false;
@@ -57,6 +61,54 @@ let wallBusyMsInWindow = 0;
 let pendingKeySentAt = 0;
 let pendingKeyVgaVersion = -1;
 let lastKeyLatencyMs = null;
+
+// Bounded worker-to-host message rate limiting (protects UI from runaway guest floods)
+let bridgeWindowStartMs = 0;
+let bridgeWindowCount = 0;
+let bridgeDroppedMessages = 0;
+let speakerWindowStartMs = 0;
+let speakerWindowCount = 0;
+let speakerDroppedMessages = 0;
+
+function resetTrafficBudgets() {
+  bridgeWindowStartMs = 0;
+  bridgeWindowCount = 0;
+  bridgeDroppedMessages = 0;
+  speakerWindowStartMs = 0;
+  speakerWindowCount = 0;
+  speakerDroppedMessages = 0;
+}
+
+function emitBoundedBridge(text) {
+  const now = performance.now();
+  if (now - bridgeWindowStartMs >= 1000) {
+    bridgeWindowStartMs = now;
+    bridgeWindowCount = 0;
+  }
+  if (bridgeWindowCount >= BRIDGE_MAX_MSGS_PER_SEC) {
+    bridgeDroppedMessages++;
+    return;
+  }
+  bridgeWindowCount++;
+  const safe = typeof text === 'string' && text.length > BRIDGE_MAX_MSG_CHARS
+    ? text.slice(0, BRIDGE_MAX_MSG_CHARS)
+    : String(text ?? '');
+  self.postMessage({ type: 'bridge', message: safe });
+}
+
+function emitBoundedSpeaker(st) {
+  const now = performance.now();
+  if (now - speakerWindowStartMs >= 1000) {
+    speakerWindowStartMs = now;
+    speakerWindowCount = 0;
+  }
+  if (speakerWindowCount >= SPEAKER_MAX_MSGS_PER_SEC) {
+    speakerDroppedMessages++;
+    return;
+  }
+  speakerWindowCount++;
+  self.postMessage({ type: 'speaker', enabled: Boolean(st.enabled), hz: Number(st.hz) || 0 });
+}
 
 function postError(err) {
   stopLoop();
@@ -133,6 +185,8 @@ function maybeSendStats(nowMs) {
     activeMsInWindow: dActiveMs,
     haltedMsInWindow: dHaltedMs,
     lastKeyLatencyMs,
+    bridgeDroppedMessages,
+    speakerDroppedMessages,
     ...st,
   });
 
@@ -223,16 +277,13 @@ function tick() {
     }
 
     // If virtual time caught up, sleep politely without slowing the guest clock or missing wakeups.
+    // Input events cancel this timer immediately via wakeOnInput(), so a 10 ms halted sleep
+    // keeps active idle CPU low while delivering full 1000 Hz IRQ0 ticks at 1.0x real-time.
     // If benchmark workerSlowdown > 1 is enabled (because Chromium CDP CPU throttling does not
     // throttle Dedicated Web Workers), sleep (workerSlowdown - 1) * busyMs for a true 1/N duty cycle.
     let delay = 0;
     if (virtualCarryNs < 1_000_000) {
-      if (vm.cpu.halted) {
-        const nextTickMs = Math.max(1, (vm.pit.getNextIrq0TimeNs() - vm.virtualTimeNs) / 1e6);
-        delay = Math.min(8, Math.max(1, Math.floor(nextTickMs)));
-      } else {
-        delay = 4;
-      }
+      delay = vm.cpu.halted ? 10 : 4;
     }
     if (workerSlowdown > 1) {
       const throttleSleepMs = Math.max(1, Math.round(busyMs * (workerSlowdown - 1)));
@@ -280,6 +331,7 @@ self.onmessage = async (event) => {
         awaitingDisk = false;
         stopLoop();
         disposed = false;
+        resetTrafficBudgets();
         const reqSlowdown = Number(msg.workerSlowdown);
         workerSlowdown = Number.isFinite(reqSlowdown) && reqSlowdown >= 1 && reqSlowdown <= 16 ? reqSlowdown : 1;
         if (framePool.length === 0) {
@@ -287,12 +339,11 @@ self.onmessage = async (event) => {
         }
         vm = new TempleMachine({
           deterministic: Boolean(msg.deterministic),
-          onBridgeMessage: (text) => {
-            self.postMessage({ type: 'bridge', message: text });
-          },
-          onSpeakerChange: (st) => {
-            self.postMessage({ type: 'speaker', enabled: st.enabled, hz: st.hz });
-          },
+          readSnapshotPage: msg.pageChannel
+            ? sharedPageReader(msg.pageChannel, request => self.postMessage(request))
+            : null,
+          onBridgeMessage: emitBoundedBridge,
+          onSpeakerChange: emitBoundedSpeaker,
           onSystemReset: () => {
             if (!vm || disposed) return;
             const wasRunning = running;
@@ -302,6 +353,7 @@ self.onmessage = async (event) => {
             const gen = workerGen;
             vm.restoreFromLoadedSnapshot().then(() => {
               if (disposed || gen !== workerGen || !vm) return;
+              resetTrafficBudgets();
               virtualCarryNs = 0;
               lastPostedFrameVersion = -1;
               lastPostedGuestFlushes = -1;
@@ -362,6 +414,7 @@ self.onmessage = async (event) => {
           const gen = workerGen;
           await vm.restoreFromLoadedSnapshot();
           if (disposed || gen !== workerGen || !vm) break;
+          resetTrafficBudgets();
           virtualCarryNs = 0;
           lastPostedFrameVersion = -1;
           lastPostedGuestFlushes = -1;

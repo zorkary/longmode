@@ -40,6 +40,7 @@ const PINNED_ASSETS = new Set([
   '/src/core/machine.js',
   '/src/core/memory.js',
   '/src/core/snapshot.js',
+  '/src/core/snapshot-pages.js',
   '/src/core/cpu/cpu.js',
   '/src/core/cpu/decode-cache.js',
   '/src/core/cpu/flags.js',

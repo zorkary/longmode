@@ -15,10 +15,16 @@ This repository is **source-only**. It does not include any TempleOS ISO, disk i
 
 ## Quick Start (No Guest Assets Required)
 
-Requires **Node.js 20+**. All unit, SMC invalidation, differential fuzz, x87, VGA, device, snapshot-format, and chunked-disk tests run offline with zero guest images:
+Requires **Node.js 20+**. All unit, SMC invalidation, loop-batching parity, differential fuzz, x87, VGA, device, TOSNAP v1/v2 snapshot, pager, bridge-hardening, and chunked-disk tests run offline with zero guest images:
 
 ```bash
 npm test
+```
+
+Run the standalone asset-free x86-64 long-mode example (assembles a synthetic 64-bit guest in memory with 4-level paging, VGA Mode 12h planar drawing, PS/2 scancode input, two-way `0xE9` bridge challenge-response, and both TOSNAP v1 and v2 demand-paged RAM restoration):
+
+```bash
+npm run example
 ```
 
 ## Running TempleOS V5.03 From a User-Supplied Image
@@ -66,18 +72,27 @@ npm run verify:guest
 
 # Local strict-CSP browser demo on http://127.0.0.1:4186/
 npm run serve
+
+# Strict-CSP Chrome benchmark (add -- --desktop-only --no-clips to skip mobile emulation / ffmpeg clips)
+npm run bench:browser
 ```
 
 Browser URL query parameters for testing:
 - `?ram=256` (default), `?ram=128`, or `?ram=512` (selects local snapshot profile if captured).
 - `?disk=chunked` (default, demand-loaded 128 KiB verified chunks) or `?disk=full` (preloads full gzipped disk).
-- Offline local use: `window.__longmodeDemo.loadLocalBuffers(snapshotArrayBuffer, diskArrayBuffer)` boots directly from local `ArrayBuffer`s without fetching server disk chunks.
+- Offline local use: `window.__longmodeDemo.loadLocalBuffers(snapshotArrayBuffer, diskArrayBuffer)` boots directly from local `ArrayBuffer`s without fetching server disk chunks (works with both TempleOS snapshots and synthetic snapshots from `examples/synthetic-guest.mjs`).
+
+### Deployment Notes and Known Limits
+
+- **Portable mode (no COOP/COEP required):** The standalone browser demo serves full TOSNAP v1 snapshots (~9.8 MiB gzip for 256 MiB RAM, ~50 s cold on 1.6 Mbps Slow 4G) without requiring cross-origin isolation headers.
+- **Optional demand-paged RAM (TOSNAP v2):** Embedding hosts that can serve `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` can supply a `SharedArrayBuffer` `pageChannel` via `src/core/snapshot-pages.js` to split snapshots into a smaller boot working set plus SHA-256-verified 128 KiB cold RAM groups. Older v1-only readers reject TOSNAP v2 snapshots cleanly.
+- **CPU, memory, games, and browser coverage:** Active unsuspended idle uses ~56% of one worker core (~65% renderer) at full 1.00x real-time 30 Hz shell refresh (~0.1% paused); unmodified 3D games run at ~1.1-1.8 guest FPS (~51-53 MIPS) due to single-core software rasterization; Safari/WebKit, Firefox, and physical mobile handsets remain untested. See [BENCHMARKS.md](./BENCHMARKS.md) and [COMPATIBILITY.md](./COMPATIBILITY.md) for measured data.
 
 ## Documentation
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md): Engine architecture, data-only basic-block cache, SMC invalidation, demand-loaded chunked ATA disk, and Web Worker API.
+- [ARCHITECTURE.md](./ARCHITECTURE.md): Engine architecture, data-only basic-block cache, guarded loop batchers, SMC invalidation, TOSNAP v1/v2 paging, demand-loaded chunked ATA disk, and Web Worker API.
 - [COMPATIBILITY.md](./COMPATIBILITY.md): Supported, partial, missing, and untested capability matrix across CPU, x87, devices, guest programs, and browsers.
-- [BENCHMARKS.md](./BENCHMARKS.md): Reproducible benchmark methodology, measured before/after results, Slow 4G transfer data, and memory lifecycle measurements.
+- [BENCHMARKS.md](./BENCHMARKS.md): Reproducible benchmark methodology, measured shell and unmodified 3D game results, Slow 4G transfer data, active idle CPU, and memory lifecycle measurements.
 - [CONTRIBUTING.md](./CONTRIBUTING.md): Clean-room engineering standards and verification requirements.
-- [SECURITY.md](./SECURITY.md): CSP policy, untrusted `0xE9` bridge boundary, CoW disk isolation, and SHA-256 asset verification.
+- [SECURITY.md](./SECURITY.md): CSP policy, untrusted `0xE9` bridge and Worker traffic bounds, CoW disk isolation, and SHA-256 asset verification.
 - [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md): Provenance and license scope boundaries.

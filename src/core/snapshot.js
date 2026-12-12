@@ -19,7 +19,9 @@
 
 export const SNAPSHOT_MAGIC = 0x4e534f54; // 'TOSN' little-endian
 export const SNAPSHOT_VERSION = 1;
+export const SNAPSHOT_PAGED_VERSION = 2;
 export const SNAPSHOT_PAGE_SIZE = 4096;
+const GROUP_PAGES = 32;
 
 const textDecoder = new TextDecoder('utf-8');
 const textEncoder = new TextEncoder();
@@ -75,8 +77,55 @@ export async function maybeGunzip(bytes) {
   return bytes;
 }
 
+function validateHotAndCold(ramSize, uniquePageCount, mappingCount, getMapping, coldGroups) {
+  if (!Number.isInteger(ramSize) || ramSize <= 0 || ramSize % SNAPSHOT_PAGE_SIZE !== 0) {
+    throw new Error(`Invalid snapshot RAM size: ${ramSize}`);
+  }
+  const maxPages = ramSize / SNAPSHOT_PAGE_SIZE;
+  const hotSet = new Uint8Array(maxPages);
+  for (let i = 0; i < mappingCount; i++) {
+    const [pageIdx, uniqueId] = getMapping(i);
+    if (pageIdx >= maxPages || uniqueId >= uniquePageCount) {
+      throw new Error(`Corrupt sparse page mapping at index ${i}: page=${pageIdx}, uniqueId=${uniqueId}`);
+    }
+    if (hotSet[pageIdx]) {
+      throw new Error(`Duplicate sparse page mapping for page ${pageIdx}`);
+    }
+    hotSet[pageIdx] = 1;
+  }
+  if (coldGroups !== undefined) {
+    if (!Array.isArray(coldGroups) || coldGroups.length === 0) {
+      throw new Error('Paged snapshot requires non-empty coldGroups array');
+    }
+    const maxGroups = Math.ceil(maxPages / GROUP_PAGES);
+    if (coldGroups.length > maxGroups) {
+      throw new Error(`Too many coldGroups (${coldGroups.length} > ${maxGroups})`);
+    }
+    const seenGroups = new Set();
+    for (const g of coldGroups) {
+      if (!g || typeof g !== 'object') throw new Error('Invalid coldGroup entry');
+      const { index, mask, hash } = g;
+      if (!Number.isInteger(index) || index < 0 || (index + 1) * GROUP_PAGES > maxPages ||
+          seenGroups.has(index) || !Number.isInteger(mask) || mask < 1 || mask > 0xffffffff ||
+          typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) {
+        throw new Error(`Invalid coldGroup entry at index ${index}`);
+      }
+      seenGroups.add(index);
+      for (let bit = 0; bit < GROUP_PAGES; bit++) {
+        if ((mask >>> bit) & 1) {
+          const p = index * GROUP_PAGES + bit;
+          if (hotSet[p]) {
+            throw new Error(`Cold group ${index} overlaps hot snapshot page ${p}`);
+          }
+        }
+      }
+    }
+  }
+}
+
 /**
- * Encode a TOSNAP v1 binary snapshot (raw, uncompressed).
+ * Encode a TOSNAP binary snapshot (v1 full sparse, or v2 paged when header.coldGroups is present).
+ * Using v2 for paged snapshots ensures older v1-only readers reject incomplete RAM loudly.
  */
 export async function encodeSnapshot(header, uniquePagesBytes, mappingsUint32) {
   const uniquePageCount = uniquePagesBytes.byteLength / SNAPSHOT_PAGE_SIZE;
@@ -87,6 +136,16 @@ export async function encodeSnapshot(header, uniquePagesBytes, mappingsUint32) {
   if (!Number.isInteger(mappingCount)) {
     throw new Error('mappingsUint32 length must be even');
   }
+
+  const isPaged = header.coldGroups !== undefined;
+  const formatVersion = isPaged ? SNAPSHOT_PAGED_VERSION : SNAPSHOT_VERSION;
+  validateHotAndCold(
+    header.ramSize,
+    uniquePageCount,
+    mappingCount,
+    (i) => [mappingsUint32[i * 2], mappingsUint32[i * 2 + 1]],
+    isPaged ? header.coldGroups : undefined,
+  );
 
   const payloadSize = 8 + uniquePagesBytes.byteLength + mappingsUint32.byteLength;
   const payload = new Uint8Array(payloadSize);
@@ -102,7 +161,7 @@ export async function encodeSnapshot(header, uniquePagesBytes, mappingsUint32) {
   const payloadSha256 = await sha256Hex(payload);
   const fullHeader = {
     ...header,
-    formatVersion: SNAPSHOT_VERSION,
+    formatVersion,
     pageSize: SNAPSHOT_PAGE_SIZE,
     uniquePageCount,
     sparsePageCount: mappingCount,
@@ -114,7 +173,7 @@ export async function encodeSnapshot(header, uniquePagesBytes, mappingsUint32) {
   const out = new Uint8Array(12 + headerBytes.byteLength + payloadSize);
   const oView = new DataView(out.buffer);
   oView.setUint32(0, SNAPSHOT_MAGIC, true);
-  oView.setUint32(4, SNAPSHOT_VERSION, true);
+  oView.setUint32(4, formatVersion, true);
   oView.setUint32(8, headerBytes.byteLength, true);
   out.set(headerBytes, 12);
   out.set(payload, 12 + headerBytes.byteLength);
@@ -141,8 +200,8 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
   }
 
   const version = view.getUint32(4, true);
-  if (version !== SNAPSHOT_VERSION) {
-    throw new Error(`Unsupported snapshot version ${version} (expected ${SNAPSHOT_VERSION})`);
+  if (version !== SNAPSHOT_VERSION && version !== SNAPSHOT_PAGED_VERSION) {
+    throw new Error(`Unsupported snapshot version ${version} (expected ${SNAPSHOT_VERSION} or ${SNAPSHOT_PAGED_VERSION})`);
   }
 
   const headerLen = view.getUint32(8, true);
@@ -157,8 +216,14 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
     throw new Error(`Corrupt snapshot JSON header: ${err.message}`);
   }
 
-  if (header.formatVersion !== SNAPSHOT_VERSION) {
-    throw new Error(`Header version mismatch: ${header.formatVersion}`);
+  if (header.formatVersion !== version) {
+    throw new Error(`Header version mismatch: ${header.formatVersion} != ${version}`);
+  }
+  if (version === SNAPSHOT_VERSION && header.coldGroups !== undefined) {
+    throw new Error('Snapshot v1 header cannot contain coldGroups (must be v2)');
+  }
+  if (version === SNAPSHOT_PAGED_VERSION && header.coldGroups === undefined) {
+    throw new Error('Snapshot v2 header missing coldGroups');
   }
   if (header.pageSize !== SNAPSHOT_PAGE_SIZE) {
     throw new Error(`Unsupported page size: ${header.pageSize}`);
@@ -196,6 +261,14 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
 
   const uniqueDataOffset = 8;
   const mappingsOffset = uniqueDataOffset + uniquePageCount * SNAPSHOT_PAGE_SIZE;
+  const parsedMView = new DataView(payload.buffer, payload.byteOffset + mappingsOffset, mappingCount * 8);
+  validateHotAndCold(
+    header.ramSize,
+    uniquePageCount,
+    mappingCount,
+    (i) => [parsedMView.getUint32(i * 8, true), parsedMView.getUint32(i * 8 + 4, true)],
+    version === SNAPSHOT_PAGED_VERSION ? header.coldGroups : undefined,
+  );
 
   return {
     header,

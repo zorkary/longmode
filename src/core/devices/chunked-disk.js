@@ -84,7 +84,7 @@ export class ChunkedCowDisk {
       if (!/^c\d{4}\.bin\.gz$/.test(meta.file)) {
         throw new Error(`Refusing unpinned chunk filename: ${meta.file}`);
       }
-      const resp = await fetch(`${this.baseUrl}/${meta.file}`, { signal });
+      const resp = await fetch(`${this.baseUrl}/${meta.file}`, { signal, credentials: 'omit', mode: 'same-origin', redirect: 'error' });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status} fetching disk chunk ${meta.file}`);
       }

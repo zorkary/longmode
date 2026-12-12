@@ -1734,6 +1734,213 @@ export class Cpu {
     return hit;
   }
 
+  // Batch a counted forward scan of equal bytes in plain RAM. Entry is just
+  // after a taken CMP byteReg, imm / JE. Repeated trips end at that same JE,
+  // with the same register value and lazy CMP flags. No external side effects.
+  // The ordinary dispatcher handles the mismatch, the bound and page changes.
+  _scanEqualBytes(load, tail, budget) {
+    const c = this.decodeCache;
+    const ops = c.ops, l = c.bStartBase[load], t = c.bStartBase[tail];
+    if (c.bCount[load] !== 3 || ops[l] !== OP_MOVZX_R64_M8 ||
+        ops[l + 8] !== OP_INC_R64 || ops[l + 16] !== OP_CMP64_RI_JCC ||
+        ((ops[l + 1] >>> 18) & 31) !== (EA_BASE_DISP << 2) || ops[l + 2] !== 0 ||
+        c.bCount[tail] !== 3 || ops[t] !== OP_INC_R64 ||
+        ops[t + 8] !== OP_INC_R64 || ops[t + 16] !== OP_JMP_REL) return 0;
+
+    // Require a complete validated chain across all three blocks. Stale
+    // links after an alias write, TLB invalidation or eviction cannot qualify.
+    const head = c.bTakenSlot[tail];
+    if (head < 0 || !c.bValid[head] || !c.bValid[load] || !c.bValid[tail] ||
+        c.bTakenGen[tail] !== c.chainGen || c.bSlotVer[head] !== c.bTakenVer[tail] ||
+        c.bFallSlot[head] !== load || c.bFallGen[head] !== c.chainGen || c.bSlotVer[load] !== c.bFallVer[head] ||
+        c.bTakenSlot[load] !== tail || c.bTakenGen[load] !== c.chainGen || c.bSlotVer[tail] !== c.bTakenVer[load]) return 0;
+    const h = c.bStartBase[head];
+    if (c.bCount[head] !== 1 || ops[h] !== OP_CMP64_RR_JCC || ((ops[h + 1] >>> 24) & 15) !== 13) return 0;
+    const byte = ops[l + 1] & 15, ptr = (ops[l + 1] >>> 8) & 15;
+    const other = ops[t + 1] & 15, counter = ops[t + 9] & 15, limit = (ops[h + 1] >>> 4) & 15;
+    if ((ops[h + 1] & 15) !== counter || (ops[l + 9] & 15) !== ptr || (ops[l + 17] & 15) !== byte ||
+        byte === ptr || byte === other || byte === counter || byte === limit || ptr === other ||
+        ptr === counter || ptr === limit || other === counter || other === limit || counter === limit) return 0;
+    const lo = this.gprLo, hi = this.gprHi;
+    if (hi[counter] !== 0 || hi[limit] !== 0) return 0;
+    const a = lo[ptr], b = hi[ptr], page = a >>> 12;
+    const idx = (Math.imul(b, 31) ^ page) & 4095;
+    const mem = this.mem;
+    if (mem.tlbTagLo[idx] !== page || mem.tlbTagHi[idx] !== b || !(mem.tlbFlags[idx] & 4)) return 0;
+    const max = Math.min(Math.floor(budget / 9), (lo[limit] >>> 0) - (lo[counter] >>> 0) - 1,
+                         4096 - (a & 4095), 0xffffffff - (lo[other] >>> 0), 0xffffffff - (a >>> 0));
+    if (max <= 0) return 0;
+    const off = (mem.tlbPhysLo[idx] | (a & 4095)) >>> 0;
+    let n = 0;
+    while (n < max && mem.ram[off + n] === lo[byte]) n++;
+    lo[counter] += n;
+    lo[other] += n;
+    lo[ptr] += n;
+    return n * 9;
+  }
+
+  // Batch a counted forward skip of equal 64-bit qwords in plain RAM.
+  // Entry is just after a taken CMP RAX, reg2 / JE in a LODSQ + MOV + CMP/JE loop.
+  // Repeated trips end at that same JE entry with exact RAX/reg2 and equal CMP flags.
+  _skipEqualQwords(cmpSlot, tailSlot, budget) {
+    if ((this.rflags & FLAG_DF) !== 0) return 0;
+    const mem = this.mem;
+    const ram32 = mem.ram32;
+    if (!ram32) return 0;
+    const c = this.decodeCache;
+    const ops = c.ops, cb = c.bStartBase[cmpSlot], tb = c.bStartBase[tailSlot];
+    if (c.bCount[cmpSlot] !== 3 || ops[cb] !== OP_LODSQ ||
+        ops[cb + 8] !== OP_MOV_R64_M64 || ((ops[cb + 9] >>> 18) & 31) !== (EA_BASE_DISP << 2) || ops[cb + 10] !== 0 ||
+        ops[cb + 16] !== OP_CMP64_RR_JCC ||
+        c.bCount[tailSlot] !== 7 || ops[tb] !== OP_ALU64_RI || ((ops[tb + 1] >>> 24) & 7) !== 0 || ops[tb + 3] !== 8 ||
+        ops[tb + 8] !== OP_INC_R64 || ops[tb + 16] !== OP_INC_R64 || ops[tb + 24] !== OP_INC_R64 ||
+        ops[tb + 32] !== OP_INC_R64 || ops[tb + 40] !== OP_DEC_R64 ||
+        ops[tb + 48] !== OP_JCC_REL || ((ops[tb + 49] >>> 24) & 15) !== 5) return 0;
+
+    if (!c.bValid[cmpSlot] || !c.bValid[tailSlot] ||
+        c.bTakenSlot[cmpSlot] !== tailSlot || c.bTakenGen[cmpSlot] !== c.chainGen || c.bSlotVer[tailSlot] !== c.bTakenVer[cmpSlot] ||
+        c.bTakenSlot[tailSlot] !== cmpSlot || c.bTakenGen[tailSlot] !== c.chainGen || c.bSlotVer[cmpSlot] !== c.bTakenVer[tailSlot]) return 0;
+
+    const reg2 = ops[cb + 9] & 15, ptr2 = (ops[cb + 9] >>> 8) & 15;
+    const cDst = ops[cb + 17] & 15, cSrc = (ops[cb + 17] >>> 4) & 15;
+    if (!((cDst === 0 && cSrc === reg2) || (cDst === reg2 && cSrc === 0))) return 0;
+    if ((ops[tb + 1] & 15) !== ptr2) return 0;
+    const rA = ops[tb + 9] & 15, rB = ops[tb + 17] & 15, rC = ops[tb + 25] & 15, rD = ops[tb + 33] & 15;
+    const cnt = ops[tb + 41] & 15;
+    // Require all 9 registers {RAX(0), RSI(6), reg2, ptr2, rA, rB, rC, rD, cnt} to be mutually distinct.
+    let mask = (1 << 0) | (1 << 6);
+    const regs = [reg2, ptr2, rA, rB, rC, rD, cnt];
+    for (let i = 0; i < 7; i++) {
+      const bit = 1 << regs[i];
+      if (mask & bit) return 0;
+      mask |= bit;
+    }
+
+    const lo = this.gprLo, hi = this.gprHi;
+    if (hi[cnt] !== 0 || (lo[cnt] >>> 0) <= 1) return 0;
+    const sLo = lo[6], sHi = hi[6];
+    const p2Lo = lo[ptr2], p2Hi = hi[ptr2];
+    if ((sLo & 3) !== 0 || (p2Lo & 3) !== 0 || (p2Lo >>> 0) > 0xfffffff7) return 0;
+    const p2NextLo = (p2Lo + 8) | 0;
+    const sPage = sLo >>> 12, pPage = p2NextLo >>> 12;
+    const sIdx = (Math.imul(sHi, 31) ^ sPage) & 4095;
+    const pIdx = (Math.imul(p2Hi, 31) ^ pPage) & 4095;
+    if (mem.tlbTagLo[sIdx] !== sPage || mem.tlbTagHi[sIdx] !== sHi || !(mem.tlbFlags[sIdx] & 4)) return 0;
+    if (mem.tlbTagLo[pIdx] !== pPage || mem.tlbTagHi[pIdx] !== p2Hi || !(mem.tlbFlags[pIdx] & 4)) return 0;
+
+    const max = Math.min(
+      Math.floor(budget / 11),
+      (lo[cnt] >>> 0) - 1,
+      (4096 - (sLo & 4095)) >>> 3,
+      (4096 - (p2NextLo & 4095)) >>> 3,
+      (0xffffffff - (sLo >>> 0)) >>> 3,
+      (0xffffffff - (p2NextLo >>> 0)) >>> 3,
+      0xffffffff - (lo[rA] >>> 0),
+      0xffffffff - (lo[rB] >>> 0),
+      0xffffffff - (lo[rC] >>> 0),
+      0xffffffff - (lo[rD] >>> 0),
+    );
+    if (max <= 0) return 0;
+
+    let sI32 = ((mem.tlbPhysLo[sIdx] | (sLo & 4095)) >>> 2);
+    let pI32 = ((mem.tlbPhysLo[pIdx] | (p2NextLo & 4095)) >>> 2);
+    let n = 0, lastLo = 0, lastHi = 0;
+    while (n < max) {
+      const v0 = ram32[sI32], v1 = ram32[sI32 + 1];
+      if (v0 !== ram32[pI32] || v1 !== ram32[pI32 + 1]) break;
+      lastLo = v0; lastHi = v1;
+      sI32 += 2; pI32 += 2;
+      n++;
+    }
+    if (n === 0) return 0;
+    const bytes = n * 8;
+    lo[0] = lastLo; hi[0] = lastHi;
+    lo[reg2] = lastLo; hi[reg2] = lastHi;
+    lo[6] += bytes;
+    lo[ptr2] += bytes;
+    lo[rA] += n; lo[rB] += n; lo[rC] += n; lo[rD] += n;
+    lo[cnt] -= n;
+    return n * 11;
+  }
+
+  // Batch a counted forward skip of equal 64-bit qwords via LODSQ + CMP [ptr1], RAX + JE
+  // -> ADD ptr1, 8 + ADD ptr2, 8 + DEC cnt + JNE (7 instr/iter).
+  _skipEqualQwordsMem(cmpSlot, tailSlot, budget) {
+    if ((this.rflags & FLAG_DF) !== 0) return 0;
+    const mem = this.mem;
+    const ram32 = mem.ram32;
+    if (!ram32) return 0;
+    const c = this.decodeCache;
+    const ops = c.ops, cb = c.bStartBase[cmpSlot], tb = c.bStartBase[tailSlot];
+    if (c.bCount[cmpSlot] !== 3 || ops[cb] !== OP_LODSQ ||
+        ops[cb + 8] !== OP_ALU64_MR || ((ops[cb + 9] >>> 24) & 7) !== 7 ||
+        ((ops[cb + 9] >>> 18) & 31) !== (EA_BASE_DISP << 2) || ops[cb + 10] !== 0 ||
+        (ops[cb + 9] & 15) !== 0 || ops[cb + 16] !== OP_JCC_REL ||
+        c.bCount[tailSlot] !== 4 ||
+        ops[tb] !== OP_ALU64_RI || ((ops[tb + 1] >>> 24) & 7) !== 0 || ops[tb + 3] !== 8 ||
+        ops[tb + 8] !== OP_ALU64_RI || ((ops[tb + 9] >>> 24) & 7) !== 0 || ops[tb + 11] !== 8 ||
+        ops[tb + 16] !== OP_DEC_R64 ||
+        ops[tb + 24] !== OP_JCC_REL || ((ops[tb + 25] >>> 24) & 15) !== 5) return 0;
+
+    if (!c.bValid[cmpSlot] || !c.bValid[tailSlot] ||
+        c.bTakenSlot[cmpSlot] !== tailSlot || c.bTakenGen[cmpSlot] !== c.chainGen || c.bSlotVer[tailSlot] !== c.bTakenVer[cmpSlot] ||
+        c.bTakenSlot[tailSlot] !== cmpSlot || c.bTakenGen[tailSlot] !== c.chainGen || c.bSlotVer[cmpSlot] !== c.bTakenVer[tailSlot]) return 0;
+
+    const ptr1 = (ops[cb + 9] >>> 8) & 15;
+    const a1 = ops[tb + 1] & 15, a2 = ops[tb + 9] & 15;
+    let ptr2;
+    if (a1 === ptr1) ptr2 = a2;
+    else if (a2 === ptr1) ptr2 = a1;
+    else return 0;
+    const cnt = ops[tb + 17] & 15;
+    // All 5 registers {RAX(0), RSI(6), ptr1, ptr2, cnt} must be mutually distinct.
+    if (ptr1 === 0 || ptr1 === 6 || ptr2 === 0 || ptr2 === 6 || cnt === 0 || cnt === 6 ||
+        ptr1 === ptr2 || ptr1 === cnt || ptr2 === cnt) return 0;
+
+    const lo = this.gprLo, hi = this.gprHi;
+    if (hi[cnt] !== 0 || (lo[cnt] >>> 0) <= 1) return 0;
+    const sLo = lo[6], sHi = hi[6];
+    const p1Lo = lo[ptr1], p1Hi = hi[ptr1];
+    if ((sLo & 3) !== 0 || (p1Lo & 3) !== 0 || (p1Lo >>> 0) > 0xfffffff7) return 0;
+    const p1NextLo = (p1Lo + 8) | 0;
+    const sPage = sLo >>> 12, pPage = p1NextLo >>> 12;
+    const sIdx = (Math.imul(sHi, 31) ^ sPage) & 4095;
+    const pIdx = (Math.imul(p1Hi, 31) ^ pPage) & 4095;
+    if (mem.tlbTagLo[sIdx] !== sPage || mem.tlbTagHi[sIdx] !== sHi || !(mem.tlbFlags[sIdx] & 4)) return 0;
+    if (mem.tlbTagLo[pIdx] !== pPage || mem.tlbTagHi[pIdx] !== p1Hi || !(mem.tlbFlags[pIdx] & 4)) return 0;
+
+    const max = Math.min(
+      Math.floor(budget / 7),
+      (lo[cnt] >>> 0) - 1,
+      (4096 - (sLo & 4095)) >>> 3,
+      (4096 - (p1NextLo & 4095)) >>> 3,
+      (0xffffffff - (sLo >>> 0)) >>> 3,
+      (0xffffffff - (p1NextLo >>> 0)) >>> 3,
+      (0xffffffff - (lo[ptr2] >>> 0)) >>> 3,
+    );
+    if (max <= 0) return 0;
+
+    let sI32 = ((mem.tlbPhysLo[sIdx] | (sLo & 4095)) >>> 2);
+    let pI32 = ((mem.tlbPhysLo[pIdx] | (p1NextLo & 4095)) >>> 2);
+    let n = 0, lastLo = 0, lastHi = 0;
+    while (n < max) {
+      const v0 = ram32[sI32], v1 = ram32[sI32 + 1];
+      if (v0 !== ram32[pI32] || v1 !== ram32[pI32 + 1]) break;
+      lastLo = v0; lastHi = v1;
+      sI32 += 2; pI32 += 2;
+      n++;
+    }
+    if (n === 0) return 0;
+    const bytes = n * 8;
+    lo[0] = lastLo; hi[0] = lastHi;
+    lo[6] += bytes;
+    lo[ptr1] += bytes;
+    lo[ptr2] += bytes;
+    lo[cnt] -= n;
+    return n * 7;
+  }
+
+
   _linkTaken(curSlot, tLo, tHi, curGen) {
     const cache = this.decodeCache;
     let tSlot = cache.lookup(tLo, tHi, this.mem);
@@ -2705,6 +2912,36 @@ export class Cpu {
                 tSlot = this._linkTaken(curSlot, tLo, tHi, curGen);
               }
               if (tSlot >= 0 && executed < maxSteps) {
+                if (cc === 4) {
+                  if (kind === OP_CMP64_RI_JCC && executed + 9 <= maxSteps) {
+                    executed += this._scanEqualBytes(curSlot, tSlot, maxSteps - executed);
+                    if (executed === maxSteps) {
+                      this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
+                    }
+                  } else if (kind === OP_CMP64_RR_JCC && executed + 11 <= maxSteps) {
+                    const skipped = this._skipEqualQwords(curSlot, tSlot, maxSteps - executed);
+                    if (skipped > 0) {
+                      executed += skipped;
+                      lfOp = LF_SUB64; lfCin = 0;
+                      lfALo = gprLo[0]; lfAHi = gprHi[0]; lfBLo = lfALo; lfBHi = lfAHi;
+                      lfResLo = 0; lfResHi = 0;
+                      if (executed === maxSteps) {
+                        this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
+                      }
+                    }
+                  } else if (kind === OP_JCC_REL && executed + 7 <= maxSteps) {
+                    const skipped = this._skipEqualQwordsMem(curSlot, tSlot, maxSteps - executed);
+                    if (skipped > 0) {
+                      executed += skipped;
+                      lfOp = LF_SUB64; lfCin = 0;
+                      lfALo = gprLo[0]; lfAHi = gprHi[0]; lfBLo = lfALo; lfBHi = lfAHi;
+                      lfResLo = 0; lfResHi = 0;
+                      if (executed === maxSteps) {
+                        this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
+                      }
+                    }
+                  }
+                }
                 curSlot = tSlot; curRipHi = tHi; base = bStartBase[tSlot]; endBase = bEndBase[tSlot];
                 continue inner;
               }

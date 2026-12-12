@@ -24,6 +24,7 @@ import { ChunkIntegrityError } from './devices/chunked-disk.js';
 import { PciBus } from './devices/pci.js';
 import { HostBridge } from './devices/bridge.js';
 import { IoBus } from './devices/io-bus.js';
+import { createPageReader } from './snapshot-pages.js';
 import { parseSnapshot } from './snapshot.js';
 
 // Virtual nanoseconds per executed guest instruction.
@@ -38,11 +39,13 @@ export class TempleMachine {
     onBridgeMessage = null,
     onSpeakerChange = null,
     onSystemReset = null,
+    readSnapshotPage = null,
   } = {}) {
     this.deterministic = deterministic;
     this.onBridgeMessage = onBridgeMessage;
     this.onSpeakerChange = onSpeakerChange;
     this.onSystemReset = onSystemReset;
+    this.readSnapshotPage = readSnapshotPage;
 
     // Devices
     this.vga = new VgaDevice();
@@ -105,7 +108,7 @@ export class TempleMachine {
     this.activeTimeNs = 0;
     this.haltedTimeNs = 0;
     this.hltSkips = 0;
-    this.rgbaBuffer = new Uint8ClampedArray(VGA_WIDTH * VGA_HEIGHT * 4);
+    this.rgbaBuffer = null;
     this._lastRenderedFrameVersion = -1;
   }
 
@@ -161,7 +164,9 @@ export class TempleMachine {
 
   _applyParsedSnapshot(parsed) {
     const { header } = parsed;
-    const isFreshMem = !this.mem || this.mem.ramSize !== header.ramSize;
+    // Allocate untouched RAM on paged reset. Clearing all 256 MiB commits
+    // every physical page and loses the benefit of the sparse working set.
+    const isFreshMem = !!header.coldGroups || !this.mem || this.mem.ramSize !== header.ramSize;
     if (isFreshMem) {
       // Fresh zero-filled ArrayBuffer: skip full-buffer fill(0) so untouched guest
       // pages stay demand-paged virtual memory instead of faulting into RSS.
@@ -174,6 +179,9 @@ export class TempleMachine {
       });
     }
     parsed.restoreRam(this.mem.ram, { skipZeroFill: isFreshMem });
+    this.mem.ensurePage = header.coldGroups
+      ? createPageReader(header.coldGroups, this.mem.ram, this.readSnapshotPage)
+      : null;
     this.mem.codePages.fill(0);
     this.mem.flushTlb();
 
@@ -209,8 +217,19 @@ export class TempleMachine {
 
     this.cpu.loadState(header.cpu);
     this.cpu.tscOffset = header.cpu?.tsc ? BigInt(header.cpu.tsc) : 13_062_000_000n;
-    this.cpu.virtualTimeNs = 0;
-    this.mem.virtualTimeNs = 0;
+    if (header.clock) {
+      const { now, next, starts } = header.clock;
+      if (!Number.isFinite(now) || now < 0 || !Number.isFinite(next) || next <= now ||
+          next - now > this.pit.channels[0].periodNs + 1 || !Array.isArray(starts) ||
+          starts.length !== 3 || starts.some(t => !Number.isFinite(t) || t < 0 || t > now)) {
+        throw Error('Invalid snapshot clock');
+      }
+      this.virtualTimeNs = now;
+      this.pit.nextIrq0Ns = next;
+      starts.forEach((t, i) => { this.pit.channels[i].startTimeNs = t; });
+    }
+    this.cpu.virtualTimeNs = this.virtualTimeNs;
+    this.mem.virtualTimeNs = this.virtualTimeNs;
     this._lastRenderedFrameVersion = -1;
   }
 
@@ -358,6 +377,7 @@ export class TempleMachine {
    * Returns { rgba, changed, frameVersion }.
    */
   renderFrame(force = false) {
+    this.rgbaBuffer ??= new Uint8ClampedArray(VGA_WIDTH * VGA_HEIGHT * 4);
     const changed = force || this.vga.dirty || this._lastRenderedFrameVersion !== this.vga.frameVersion;
     if (changed) {
       this.vga.renderRgba(this.rgbaBuffer);
@@ -431,6 +451,7 @@ export class TempleMachine {
     }
     this._retainedSnapshotBytes = null;
     this._snapshotHeader = null;
+    this.readSnapshotPage = null;
     this.mem = null;
     this.cpu = null;
     this.disk = null;

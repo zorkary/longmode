@@ -43,6 +43,7 @@ export class PageFaultError extends Error {
 export class Memory {
   constructor({ ramSize = DEFAULT_RAM_SIZE, vga = null, lapic = null, ioapic = null, hpet = null } = {}) {
     this.ramSize = ramSize;
+    this.ensurePage = null;
     this.ramBuffer = new ArrayBuffer(ramSize);
     this.ram = new Uint8Array(this.ramBuffer);
     this.ram32 = IS_LITTLE_ENDIAN ? new Int32Array(this.ramBuffer) : null;
@@ -131,6 +132,10 @@ export class Memory {
     if (physAddr < 0 || physAddr + 8 > this.ramSize) {
       return { lo: 0, hi: 0 };
     }
+    if (this.ensurePage) {
+      this.ensurePage(physAddr >>> 12);
+      if ((physAddr & 4095) > 4088) this.ensurePage((physAddr + 7) >>> 12);
+    }
     return {
       lo: this.view.getUint32(physAddr, true),
       hi: this.view.getUint32(physAddr + 4, true),
@@ -146,6 +151,7 @@ export class Memory {
     const vPageLo = vLo >>> 12;
 
     if (!this.pagingEnabled) {
+      if (this.ensurePage && vHi === 0 && (vLo >>> 0) < this.ramSize) this.ensurePage(vPageLo);
       const fastRam = (vHi === 0 && (vLo >>> 0) < this.ramSize && !((vLo >>> 0) >= 0xa0000 && (vLo >>> 0) < 0xc0000));
       this.tlbTagLo[idx] = vPageLo;
       this.tlbTagHi[idx] = vHi;
@@ -217,6 +223,7 @@ export class Memory {
       }
     }
 
+    if (this.ensurePage && physPageHi === 0 && physPageLo < this.ramSize) this.ensurePage(physPageLo >>> 12);
     const inVga = (physPageHi === 0 && physPageLo >= 0xa0000 && physPageLo < 0xc0000);
     const fastRam = (physPageHi === 0 && physPageLo < this.ramSize && !inVga);
     const fl = TLB_PRESENT | (writable ? TLB_WRITABLE : 0) | (fastRam ? TLB_FAST_RAM : 0);
@@ -253,6 +260,7 @@ export class Memory {
   physRead8(physLo, physHi) {
     if (physHi !== 0) return 0xff;
     const p = physLo >>> 0;
+    if (this.ensurePage && p < this.ramSize) this.ensurePage(p >>> 12);
     if (p >= 0xa0000 && p < 0xb0000) {
       return this.vga ? this.vga.memRead8(p - 0xa0000) : 0xff;
     }
@@ -278,6 +286,7 @@ export class Memory {
   physWrite8(physLo, physHi, val) {
     if (physHi !== 0) return;
     const p = physLo >>> 0;
+    if (this.ensurePage && p < this.ramSize) this.ensurePage(p >>> 12);
     const v = val & 0xff;
     if (p >= 0xa0000 && p < 0xb0000) {
       if (this.vga) this.vga.memWrite8(p - 0xa0000, v);
@@ -304,6 +313,7 @@ export class Memory {
   physRead32(physLo, physHi) {
     if (physHi !== 0) return 0xffffffff;
     const p = physLo >>> 0;
+    if (this.ensurePage && p < this.ramSize) this.ensurePage(p >>> 12);
     if (p >= LAPIC_BASE && p < LAPIC_BASE + 0x1000 && this.lapic) {
       return this.lapic.read32(p - LAPIC_BASE);
     }
@@ -323,6 +333,7 @@ export class Memory {
   physWrite32(physLo, physHi, val) {
     if (physHi !== 0) return;
     const p = physLo >>> 0;
+    if (this.ensurePage && p < this.ramSize) this.ensurePage(p >>> 12);
     if (p >= LAPIC_BASE && p < LAPIC_BASE + 0x1000 && this.lapic) {
       this.lapic.write32(p - LAPIC_BASE, val >>> 0);
       return;
