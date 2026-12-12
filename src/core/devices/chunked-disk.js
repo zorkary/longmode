@@ -286,7 +286,22 @@ export class ChunkedCowDisk {
             throw abortErr;
           }
           const fetchedU8 = fetched instanceof Uint8Array ? fetched : new Uint8Array(fetched);
-          const raw = await maybeGunzip(fetchedU8);
+          let raw;
+          try {
+            raw = await maybeGunzip(fetchedU8, {
+              expectedBytes: this.chunkSize,
+              maxBytes: this.chunkSize,
+              signal: controller.signal,
+            });
+          } catch (gzErr) {
+            if (gzErr?.code === 'ERR_DECOMPRESS_SIZE') {
+              throw new ChunkIntegrityError(
+                `Chunk ${chunkIdx} size mismatch: ${gzErr.message}`,
+                { chunkIndex: chunkIdx },
+              );
+            }
+            throw gzErr;
+          }
           if (raw.byteLength !== this.chunkSize) {
             throw new ChunkIntegrityError(
               `Chunk ${chunkIdx} size mismatch: expected ${this.chunkSize}, got ${raw.byteLength}`,

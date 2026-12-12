@@ -382,3 +382,34 @@ test('_skipEqualQwordsMem: fires and matches step() across budgets, mismatch, co
   fi.cpu.step();
   assertCpuParity(ri, fi, 'post-IRQ delivery');
 });
+
+test('DecodeCache bBatchKind pre-filter skips non-matching JE blocks without missing valid loop batchers', () => {
+  // Non-matching loop ending in plain JE (OP_JCC_REL cc=4):
+  //   0x20000: dec rcx (48 ff c9); xor rax, rax (48 31 c0 -> ZF=1); je +0 (74 00 -> 0x20008);
+  //   0x20008: test rcx, rcx (48 85 c9); jne -13 (75 f3 -> 0x20000); hlt (f4)
+  const nonMatchingJe = new Uint8Array([
+    0x48, 0xff, 0xc9,
+    0x48, 0x31, 0xc0,
+    0x74, 0x00,
+    0x48, 0x85, 0xc9,
+    0x75, 0xf3,
+    0xf4,
+  ]);
+  const { ref, fast } = makePair(nonMatchingJe, { 1: 50 }, null);
+  let scanCalls = 0, qwordCalls = 0, qwordMemCalls = 0;
+  const o1 = fast.cpu._scanEqualBytes.bind(fast.cpu);
+  const o2 = fast.cpu._skipEqualQwords.bind(fast.cpu);
+  const o3 = fast.cpu._skipEqualQwordsMem.bind(fast.cpu);
+  fast.cpu._scanEqualBytes = (...a) => { scanCalls++; return o1(...a); };
+  fast.cpu._skipEqualQwords = (...a) => { qwordCalls++; return o2(...a); };
+  fast.cpu._skipEqualQwordsMem = (...a) => { qwordMemCalls++; return o3(...a); };
+
+  while (!ref.cpu.halted) ref.cpu.step();
+  while (!fast.cpu.halted) fast.cpu.runBurst(5000);
+  assertCpuParity(ref, fast, 'non-matching JE pre-filter');
+  assert.equal(scanCalls, 0);
+  assert.equal(qwordCalls, 0);
+  assert.equal(qwordMemCalls, 0, 'decode-time bBatchKind=0 must skip calling _skipEqualQwordsMem on non-matching JE');
+  const slot = fast.cpu.decodeCache.hashSlot(0x20000, 0);
+  assert.equal(fast.cpu.decodeCache.bBatchKind[slot], 0);
+});

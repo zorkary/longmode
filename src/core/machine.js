@@ -56,7 +56,7 @@ export class TempleMachine {
     this.pit = new PitDevice({
       onIrq0: () => this.pic.pulseIrq(0),
       onSpeakerChange: (st) => {
-        if (this.onSpeakerChange) this.onSpeakerChange(st);
+        if (!this._disposed && this.onSpeakerChange) this.onSpeakerChange(st);
       },
     });
     this.rtc = new RtcDevice({ deterministic });
@@ -66,13 +66,13 @@ export class TempleMachine {
         else this.pic.lowerIrq(irq);
       },
       onSystemReset: () => {
-        if (this.onSystemReset) this.onSystemReset();
+        if (!this._disposed && this.onSystemReset) this.onSystemReset();
       },
     });
     this.pci = new PciBus();
     this.bridge = new HostBridge({
       onMessage: (msg) => {
-        if (this.onBridgeMessage) this.onBridgeMessage(msg);
+        if (!this._disposed && this.onBridgeMessage) this.onBridgeMessage(msg);
       },
     });
 
@@ -126,9 +126,19 @@ export class TempleMachine {
   async init(snapshotBytes, diskOrBytes, { verifyHash = true } = {}) {
     this._disposed = false;
     this._lifecycleGen = ((this._lifecycleGen + 1) >>> 0) || 1;
+    const gen = this._lifecycleGen;
+    if (this.disk && this.disk !== diskOrBytes && typeof this.disk.cancelPending === 'function') {
+      this.disk.cancelPending();
+    }
     const t0 = performance.now();
     const snapU8 = snapshotBytes instanceof Uint8Array ? snapshotBytes : new Uint8Array(snapshotBytes);
     const parsed = await parseSnapshot(snapU8, { verifyHash });
+    if (this._disposed || gen !== this._lifecycleGen) {
+      if (diskOrBytes && diskOrBytes !== this.disk && typeof diskOrBytes.dispose === 'function') {
+        diskOrBytes.dispose();
+      }
+      return null;
+    }
     const parseMs = performance.now() - t0;
 
     this._retainedSnapshotBytes = snapU8;
@@ -136,6 +146,9 @@ export class TempleMachine {
 
     const t1 = performance.now();
     if (diskOrBytes) {
+      if (this.disk && this.disk !== diskOrBytes && typeof this.disk.dispose === 'function') {
+        this.disk.dispose();
+      }
       if (typeof diskOrBytes.readSector === 'function' && typeof diskOrBytes.writeSector === 'function') {
         this.disk = diskOrBytes;
       } else {
@@ -238,16 +251,20 @@ export class TempleMachine {
    * by re-decompressing the compact retained snapshot (no ~70-100 MiB raw copy kept in RAM).
    */
   async restoreFromLoadedSnapshot({ verifyHash = true } = {}) {
-    if (!this._retainedSnapshotBytes) {
+    if (this._disposed) return false;
+    const snapBytes = this._retainedSnapshotBytes;
+    if (!snapBytes) {
       throw new Error('No snapshot loaded');
     }
     this._lifecycleGen = ((this._lifecycleGen + 1) >>> 0) || 1;
+    const gen = this._lifecycleGen;
     if (this.disk && typeof this.disk.cancelPending === 'function') {
       this.disk.cancelPending();
     }
-    const parsed = await parseSnapshot(this._retainedSnapshotBytes, { verifyHash });
-    if (this._disposed) return;
+    const parsed = await parseSnapshot(snapBytes, { verifyHash });
+    if (this._disposed || gen !== this._lifecycleGen) return false;
     this._applyParsedSnapshot(parsed);
+    return true;
   }
 
   resetDiskOverlay() {
@@ -452,6 +469,9 @@ export class TempleMachine {
     this._retainedSnapshotBytes = null;
     this._snapshotHeader = null;
     this.readSnapshotPage = null;
+    this.onBridgeMessage = null;
+    this.onSpeakerChange = null;
+    this.onSystemReset = null;
     this.mem = null;
     this.cpu = null;
     this.disk = null;

@@ -1943,9 +1943,16 @@ export class Cpu {
 
   _linkTaken(curSlot, tLo, tHi, curGen) {
     const cache = this.decodeCache;
+    const curVer = cache.bSlotVer[curSlot];
     let tSlot = cache.lookup(tLo, tHi, this.mem);
     if (tSlot < 0) tSlot = cache.decodeBlock(tLo, tHi, this.mem);
-    if (tSlot >= 0 && cache.chainGen === curGen) {
+    if (
+      tSlot >= 0 &&
+      cache.chainGen === curGen &&
+      cache.bValid[curSlot] !== 0 &&
+      cache.bSlotVer[curSlot] === curVer &&
+      cache.bValid[tSlot] !== 0
+    ) {
       cache.bTakenSlot[curSlot] = tSlot;
       cache.bTakenVer[curSlot] = cache.bSlotVer[tSlot];
       cache.bTakenGen[curSlot] = curGen;
@@ -1955,9 +1962,16 @@ export class Cpu {
 
   _linkFall(curSlot, fLo, fHi, curGen) {
     const cache = this.decodeCache;
+    const curVer = cache.bSlotVer[curSlot];
     let fSlot = cache.lookup(fLo, fHi, this.mem);
     if (fSlot < 0) fSlot = cache.decodeBlock(fLo, fHi, this.mem);
-    if (fSlot >= 0 && cache.chainGen === curGen) {
+    if (
+      fSlot >= 0 &&
+      cache.chainGen === curGen &&
+      cache.bValid[curSlot] !== 0 &&
+      cache.bSlotVer[curSlot] === curVer &&
+      cache.bValid[fSlot] !== 0
+    ) {
       cache.bFallSlot[curSlot] = fSlot;
       cache.bFallVer[curSlot] = cache.bSlotVer[fSlot];
       cache.bFallGen[curSlot] = curGen;
@@ -2904,57 +2918,68 @@ export class Cpu {
             }
 
             executed += isFused ? 2 : 1;
-            const curGen = cache.chainGen;
             if (taken) {
               const tLo = ops[base + 2], tHi = ops[base + 4];
-              let tSlot = bTakenSlot[curSlot];
-              if (tSlot < 0 || bTakenGen[curSlot] !== curGen || bSlotVer[tSlot] !== bTakenVer[curSlot]) {
-                tSlot = this._linkTaken(curSlot, tLo, tHi, curGen);
-              }
-              if (tSlot >= 0 && executed < maxSteps) {
-                if (cc === 4) {
-                  if (kind === OP_CMP64_RI_JCC && executed + 9 <= maxSteps) {
-                    executed += this._scanEqualBytes(curSlot, tSlot, maxSteps - executed);
-                    if (executed === maxSteps) {
-                      this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
-                    }
-                  } else if (kind === OP_CMP64_RR_JCC && executed + 11 <= maxSteps) {
-                    const skipped = this._skipEqualQwords(curSlot, tSlot, maxSteps - executed);
-                    if (skipped > 0) {
-                      executed += skipped;
-                      lfOp = LF_SUB64; lfCin = 0;
-                      lfALo = gprLo[0]; lfAHi = gprHi[0]; lfBLo = lfALo; lfBHi = lfAHi;
-                      lfResLo = 0; lfResHi = 0;
-                      if (executed === maxSteps) {
-                        this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
-                      }
-                    }
-                  } else if (kind === OP_JCC_REL && executed + 7 <= maxSteps) {
-                    const skipped = this._skipEqualQwordsMem(curSlot, tSlot, maxSteps - executed);
-                    if (skipped > 0) {
-                      executed += skipped;
-                      lfOp = LF_SUB64; lfCin = 0;
-                      lfALo = gprLo[0]; lfAHi = gprHi[0]; lfBLo = lfALo; lfBHi = lfAHi;
-                      lfResLo = 0; lfResHi = 0;
-                      if (executed === maxSteps) {
-                        this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
+              if (executed < maxSteps) {
+                const curGen = cache.chainGen;
+                let tSlot = bTakenSlot[curSlot];
+                let curOk = 1;
+                if (tSlot < 0 || bTakenGen[curSlot] !== curGen || bSlotVer[tSlot] !== bTakenVer[curSlot]) {
+                  const curVer = bSlotVer[curSlot];
+                  tSlot = this._linkTaken(curSlot, tLo, tHi, curGen);
+                  curOk = (cache.chainGen === curGen && bValid[curSlot] !== 0 && bSlotVer[curSlot] === curVer) ? 1 : 0;
+                }
+                if (tSlot >= 0) {
+                  if (cc === 4 && curOk !== 0) {
+                    const bKind = cache.bBatchKind[curSlot];
+                    if (bKind !== 0) {
+                      if (bKind === 1 && executed + 9 <= maxSteps) {
+                        executed += this._scanEqualBytes(curSlot, tSlot, maxSteps - executed);
+                        if (executed === maxSteps) {
+                          this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
+                        }
+                      } else if (bKind === 2 && executed + 11 <= maxSteps) {
+                        const skipped = this._skipEqualQwords(curSlot, tSlot, maxSteps - executed);
+                        if (skipped > 0) {
+                          executed += skipped;
+                          lfOp = LF_SUB64; lfCin = 0;
+                          lfALo = gprLo[0]; lfAHi = gprHi[0]; lfBLo = lfALo; lfBHi = lfAHi;
+                          lfResLo = 0; lfResHi = 0;
+                          if (executed === maxSteps) {
+                            this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
+                          }
+                        }
+                      } else if (bKind === 3 && executed + 7 <= maxSteps) {
+                        const skipped = this._skipEqualQwordsMem(curSlot, tSlot, maxSteps - executed);
+                        if (skipped > 0) {
+                          executed += skipped;
+                          lfOp = LF_SUB64; lfCin = 0;
+                          lfALo = gprLo[0]; lfAHi = gprHi[0]; lfBLo = lfALo; lfBHi = lfAHi;
+                          lfResLo = 0; lfResHi = 0;
+                          if (executed === maxSteps) {
+                            this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
+                          }
+                        }
                       }
                     }
                   }
+                  curSlot = tSlot; curRipHi = tHi; base = bStartBase[tSlot]; endBase = bEndBase[tSlot];
+                  continue inner;
                 }
-                curSlot = tSlot; curRipHi = tHi; base = bStartBase[tSlot]; endBase = bEndBase[tSlot];
-                continue inner;
               }
               this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
             } else {
               const fLo = ops[base + 7], fHi = bEndRipHi[curSlot];
-              let fSlot = bFallSlot[curSlot];
-              if (fSlot < 0 || bFallGen[curSlot] !== curGen || bSlotVer[fSlot] !== bFallVer[curSlot]) {
-                fSlot = this._linkFall(curSlot, fLo, fHi, curGen);
-              }
-              if (fSlot >= 0 && executed < maxSteps) {
-                curSlot = fSlot; curRipHi = fHi; base = bStartBase[fSlot]; endBase = bEndBase[fSlot];
-                continue inner;
+              if (executed < maxSteps) {
+                const curGen = cache.chainGen;
+                let fSlot = bFallSlot[curSlot];
+                if (fSlot < 0 || bFallGen[curSlot] !== curGen || bSlotVer[fSlot] !== bFallVer[curSlot]) {
+                  fSlot = this._linkFall(curSlot, fLo, fHi, curGen);
+                }
+                if (fSlot >= 0) {
+                  curSlot = fSlot; curRipHi = fHi; base = bStartBase[fSlot]; endBase = bEndBase[fSlot];
+                  continue inner;
+                }
               }
               this.ripLo = fLo; this.ripHi = fHi; curSlot = -1; break inner;
             }
@@ -2963,14 +2988,16 @@ export class Cpu {
           case OP_JMP_REL: {
             const tLo = ops[base + 2], tHi = ops[base + 4];
             executed++;
-            const curGen = cache.chainGen;
-            let tSlot = bTakenSlot[curSlot];
-            if (tSlot < 0 || bTakenGen[curSlot] !== curGen || bSlotVer[tSlot] !== bTakenVer[curSlot]) {
-              tSlot = this._linkTaken(curSlot, tLo, tHi, curGen);
-            }
-            if (tSlot >= 0 && executed < maxSteps) {
-              curSlot = tSlot; curRipHi = tHi; base = bStartBase[tSlot]; endBase = bEndBase[tSlot];
-              continue inner;
+            if (executed < maxSteps) {
+              const curGen = cache.chainGen;
+              let tSlot = bTakenSlot[curSlot];
+              if (tSlot < 0 || bTakenGen[curSlot] !== curGen || bSlotVer[tSlot] !== bTakenVer[curSlot]) {
+                tSlot = this._linkTaken(curSlot, tLo, tHi, curGen);
+              }
+              if (tSlot >= 0) {
+                curSlot = tSlot; curRipHi = tHi; base = bStartBase[tSlot]; endBase = bEndBase[tSlot];
+                continue inner;
+              }
             }
             this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
           }
@@ -3016,17 +3043,16 @@ export class Cpu {
               smc = this._coldWrite64(newLo, newHi, retLo, retHi, ops[base + 6], curRipHi, executed, lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
             }
             executed++;
-            if (!smc) {
+            if (!smc && executed < maxSteps) {
               const curGen = cache.chainGen;
               let tSlot = bTakenSlot[curSlot];
               if (tSlot < 0 || bTakenGen[curSlot] !== curGen || bSlotVer[tSlot] !== bTakenVer[curSlot]) {
                 tSlot = this._linkTaken(curSlot, tLo, tHi, curGen);
               }
-              if (tSlot >= 0 && executed < maxSteps) {
+              if (tSlot >= 0) {
                 curSlot = tSlot; curRipHi = tHi; base = bStartBase[tSlot]; endBase = bEndBase[tSlot];
                 continue inner;
               }
-              this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
             }
             this.ripLo = tLo; this.ripHi = tHi; curSlot = -1; break inner;
           }

@@ -11,6 +11,8 @@
  *   reset, faults, interrupts, and TF single-stepping.
  */
 
+import { PageFaultError } from '../memory.js';
+
 // Compact decoded opcode kinds executed in Cpu._execBlock()
 export const OP_FALLBACK       = 0;  // Delegate single instruction to _execOne()
 export const OP_MOV_R64_R64    = 1;
@@ -132,6 +134,7 @@ export class DecodeCache {
     this.bEndBase   = new Int32Array(BLOCK_TABLE_SIZE);
     this.bEndRipLo  = new Int32Array(BLOCK_TABLE_SIZE);
     this.bEndRipHi  = new Int32Array(BLOCK_TABLE_SIZE);
+    this.bBatchKind = new Uint8Array(BLOCK_TABLE_SIZE);
 
     // Direct block-to-block chaining metadata (sound across SMC, aliases, remaps, and evictions)
     this.bSlotVer   = new Uint32Array(BLOCK_TABLE_SIZE);
@@ -155,6 +158,7 @@ export class DecodeCache {
 
   flush() {
     this.bValid.fill(0);
+    this.bBatchKind.fill(0);
     this.bTakenSlot.fill(-1);
     this.bFallSlot.fill(-1);
     this.poolTop = 0;
@@ -197,7 +201,13 @@ export class DecodeCache {
    * Only decodes from fast RAM pages; returns -1 if initial page is non-RAM/faulting.
    */
   decodeBlock(startRipLo, startRipHi, mem) {
-    const firstPhys = mem.translateFast(startRipLo, startRipHi, false);
+    let firstPhys;
+    try {
+      firstPhys = mem.translateFast(startRipLo, startRipHi, false);
+    } catch (err) {
+      if (err instanceof PageFaultError) return -1;
+      throw err;
+    }
     if (firstPhys < 0) return -1;
 
     if (this.poolTop + MAX_BLOCK_OPS > MAX_POOL_OPS) {
@@ -228,7 +238,16 @@ export class DecodeCache {
       } else if (pPage2 >= 0 && vpLo === vPage2Lo && curHi === vPage2Hi) {
         phys = (pPage2 << 12) | off;
       } else if (pPage2 < 0) {
-        const p = mem.translateFast(curLo, curHi, false);
+        let p;
+        try {
+          p = mem.translateFast(curLo, curHi, false);
+        } catch (err) {
+          if (err instanceof PageFaultError) {
+            pageLimitHit = true;
+            return -1;
+          }
+          throw err;
+        }
         if (p < 0) {
           pageLimitHit = true;
           return -1;
@@ -415,6 +434,34 @@ export class DecodeCache {
     this.bEndBase[slot]   = (startIdx + count) * OP_STRIDE;
     this.bEndRipLo[slot]  = curLo;
     this.bEndRipHi[slot]  = curHi;
+    let batchKind = 0;
+    if (count === 3) {
+      const b0 = startIdx * OP_STRIDE;
+      const k0 = ops[b0];
+      const k1 = ops[b0 + 8];
+      const k2 = ops[b0 + 16];
+      if (((ops[b0 + 17] >>> 24) & 15) === 4) {
+        if (
+          k0 === OP_MOVZX_R64_M8 && k1 === OP_INC_R64 && k2 === OP_CMP64_RI_JCC &&
+          ((ops[b0 + 1] >>> 18) & 31) === (EA_BASE_DISP << 2) && ops[b0 + 2] === 0
+        ) {
+          batchKind = 1;
+        } else if (
+          k0 === OP_LODSQ && k1 === OP_MOV_R64_M64 && k2 === OP_CMP64_RR_JCC &&
+          ((ops[b0 + 9] >>> 18) & 31) === (EA_BASE_DISP << 2) && ops[b0 + 10] === 0
+        ) {
+          batchKind = 2;
+        } else if (
+          k0 === OP_LODSQ && k1 === OP_ALU64_MR && k2 === OP_JCC_REL &&
+          ((ops[b0 + 9] >>> 24) & 7) === 7 &&
+          ((ops[b0 + 9] >>> 18) & 31) === (EA_BASE_DISP << 2) && ops[b0 + 10] === 0 &&
+          (ops[b0 + 9] & 15) === 0
+        ) {
+          batchKind = 3;
+        }
+      }
+    }
+    this.bBatchKind[slot] = batchKind;
     this.bTakenSlot[slot] = -1;
     this.bFallSlot[slot]  = -1;
 

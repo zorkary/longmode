@@ -21,7 +21,8 @@ The emulator enforces the following isolation boundaries:
 4. **Immutable base disk, strict fetch policy, and disposable CoW overlay:**
    - Guest IDE writes never touch the host filesystem or modify the base disk image; they live solely in an in-memory `Map` cleared on `reset()` or `dispose()`.
    - When using demand-loaded chunks (`src/core/devices/chunked-disk.js`), every chunk filename is validated against `/^c\d{4}\.bin\.gz$/`, fetched with `{ credentials: 'omit', mode: 'same-origin', redirect: 'error' }`, decompressed via `DecompressionStream`, and verified against its pinned SHA-256 hash in `manifest.json` before entering the cache (`ChunkIntegrityError` halts execution on mismatch).
-5. **Snapshot integrity and optional TOSNAP v2 paging (`src/core/snapshot.js`, `src/core/snapshot-pages.js`):**
+5. **Snapshot integrity, bounded streaming decompression, and optional TOSNAP v2 paging (`src/core/snapshot.js`, `src/core/snapshot-pages.js`):**
+   - `gunzipBytes()` streams into bounded output buffers with mid-stream `maxBytes`/`expectedBytes` enforcement (aborting oversized payloads before allocation) and `AbortSignal` cancellation.
    - Snapshots are SHA-256 verified over their payload and rejected on duplicate, out-of-range, or overlapping hot/cold page mappings.
    - Paged snapshots use `formatVersion = 2` so v1-only readers reject incomplete RAM loudly.
    - Using `sharedPageReader()` in a browser requires cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`) and host-side SHA-256 verification before copying any cold group into the `SharedArrayBuffer`.

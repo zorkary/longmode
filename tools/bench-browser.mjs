@@ -26,6 +26,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { statsOf, summarizeWindowStats } from './bench-stats.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -63,25 +64,6 @@ const CDP_PORT = 9238;
 const BASE_URL = `http://127.0.0.1:${SERVER_PORT}/`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function percentile(values, p) {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return Number(sorted[idx].toFixed(1));
-}
-
-function statsOf(values) {
-  if (!values.length) return { count: 0, median: null, p95: null, min: null, max: null };
-  const sorted = [...values].sort((a, b) => a - b);
-  return {
-    count: sorted.length,
-    median: percentile(sorted, 50),
-    p95: percentile(sorted, 95),
-    min: Number(sorted[0].toFixed(1)),
-    max: Number(sorted[sorted.length - 1].toFixed(1)),
-  };
-}
 
 class CdpClient {
   constructor(wsUrl) {
@@ -287,6 +269,7 @@ const INSTALL_PROBE_JS = `(() => {
     commits: 0,
     distinctSceneFrames: 0,
     lastBodyHash: 0,
+    windowStartMs: performance.now(),
     sceneCommitTimes: [],
     lastGreenCount: 0,
     lastRedCount: 0,
@@ -294,7 +277,17 @@ const INSTALL_PROBE_JS = `(() => {
     resetWindow() {
       this.commits = 0;
       this.distinctSceneFrames = 0;
+      this.windowStartMs = performance.now();
       this.sceneCommitTimes = [];
+    },
+    snapshotWindow() {
+      return {
+        commits: this.commits,
+        distinctSceneFrames: this.distinctSceneFrames,
+        windowStartMs: this.windowStartMs,
+        windowEndMs: performance.now(),
+        sceneCommitTimes: this.sceneCommitTimes.slice(),
+      };
     },
     waitFor(predicate, timeoutMs = 15000) {
       return new Promise((resolve, reject) => {
@@ -370,35 +363,15 @@ const INSTALL_PROBE_JS = `(() => {
   return true;
 })()`;
 
-function summarizeStatsHistory(samples, sceneCommitTimes) {
-  if (!samples.length) return null;
-  const avg = (fn) => samples.reduce((s, x) => s + fn(x), 0) / samples.length;
-  const max = (fn) => Math.max(...samples.map(fn));
-  const frameIntervals = [];
-  for (let i = 1; i < sceneCommitTimes.length; i++) {
-    frameIntervals.push(sceneCommitTimes[i] - sceneCommitTimes[i - 1]);
-  }
-  const longStallsOver250 = frameIntervals.filter((dt) => dt > 250).length;
-  const longStallsOver500 = frameIntervals.filter((dt) => dt > 500).length;
-  const longStallsOver1000 = frameIntervals.filter((dt) => dt > 1000).length;
-  const totalWindowSec = sceneCommitTimes.length >= 2
-    ? (sceneCommitTimes[sceneCommitTimes.length - 1] - sceneCommitTimes[0]) / 1000
-    : (samples.length * 0.5);
-
-  return {
-    sampleCount: samples.length,
-    avgIps: Math.round(avg((x) => x.ips)),
-    avgMips: Number((avg((x) => x.ips) / 1e6).toFixed(2)),
-    avgGuestFps: Number(avg((x) => x.fps).toFixed(2)),
-    avgCanvasFps: Number(avg((x) => x.canvasFps ?? x.fps).toFixed(2)),
-    distinctSceneFrames: sceneCommitTimes.length,
-    distinctSceneFps: Number((sceneCommitTimes.length > 1 ? (sceneCommitTimes.length - 1) / Math.max(totalWindowSec, 0.001) : 0).toFixed(2)),
-    frameTimeMs: statsOf(frameIntervals),
-    longStalls: { over250ms: longStallsOver250, over500ms: longStallsOver500, over1000ms: longStallsOver1000 },
-    avgVirtualTimeRatio: Number(avg((x) => x.virtualTimeRatio).toFixed(3)),
-    avgWorkerCpuPct: Number(avg((x) => x.workerCpuPct).toFixed(1)),
-    maxWorkerCpuPct: Number(max((x) => x.workerCpuPct).toFixed(1)),
-  };
+function summarizeStatsHistory(samples, probeSnap) {
+  if (!samples.length && (!probeSnap || !probeSnap.windowEndMs)) return null;
+  return summarizeWindowStats({
+    samples,
+    sceneCommitTimes: probeSnap.sceneCommitTimes,
+    windowStartMs: probeSnap.windowStartMs,
+    windowEndMs: probeSnap.windowEndMs,
+    canvasCommits: probeSnap.commits,
+  });
 }
 
 async function waitReady(cdp, timeoutMs = 60000) {
@@ -546,8 +519,8 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
   await cdp.evalJs('window.__longmodeDemo.getMetrics().statsHistory.length = 0; window.__probe.resetWindow();');
   await sleep(5000);
   const idleSamples = await cdp.evalJs('window.__longmodeDemo.getMetrics().statsHistory.slice()');
-  const idleSceneTimes = await cdp.evalJs('window.__probe.sceneCommitTimes.slice()');
-  const idleSummary = summarizeStatsHistory(idleSamples, idleSceneTimes);
+  const idleProbeSnap = await cdp.evalJs('window.__probe.snapshotWindow()');
+  const idleSummary = summarizeStatsHistory(idleSamples, idleProbeSnap);
   const memSteady = await getPerfMemMb(cdp);
   const rssSteady = getProcessTreeRssMb(chromePid);
   console.log('Idle:', JSON.stringify(idleSummary), 'RSS:', JSON.stringify(rssSteady));
@@ -685,17 +658,18 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
     const gDiskStart = await cdp.evalJs('({ diskMode: window.__longmodeDemo.getMetrics().diskMode, chunks: window.__longmodeDemo.getMetrics().diskChunksFetched || 0, bytes: window.__longmodeDemo.getMetrics().diskTransferBytes || 0 })');
     const bytesThroughGameStart = cdp.getTotalTransferBytes() + (gDiskStart.diskMode === 'chunked' ? gDiskStart.bytes : 0);
 
-    // Measure input-to-motion latency (3 steering probes)
-    const motionCommitLatencies = [];
-    const motionRafLatencies = [];
+    // Measure input-to-next-image proxy (3 steering probes; measures keyDown to next
+    // distinct body hash, not proven per-key motion).
+    const nextImageProxyCommitLatencies = [];
+    const nextImageProxyRafLatencies = [];
     const probeKeys = ['ArrowRight', 'ArrowLeft', 'Space'];
     for (const pk of probeKeys) {
       try {
         const waitP = cdp.evalJs(`window.__probe.waitFor((info, changed) => changed, ${cpuRate > 1 ? 15000 : 6000})`);
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', code: pk, key: pk === 'Space' ? ' ' : pk });
         const res = await waitP;
-        motionCommitLatencies.push(res.commitMs);
-        motionRafLatencies.push(res.rafMs);
+        nextImageProxyCommitLatencies.push(res.commitMs);
+        nextImageProxyRafLatencies.push(res.rafMs);
         await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', code: pk, key: pk === 'Space' ? ' ' : pk });
         await sleep(150);
       } catch {
@@ -727,8 +701,8 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
     }
 
     const gSamples = await cdp.evalJs('window.__longmodeDemo.getMetrics().statsHistory.slice()');
-    const gSceneTimes = await cdp.evalJs('window.__probe.sceneCommitTimes.slice()');
-    const gSummary = summarizeStatsHistory(gSamples, gSceneTimes);
+    const gProbeSnap = await cdp.evalJs('window.__probe.snapshotWindow()');
+    const gSummary = summarizeStatsHistory(gSamples, gProbeSnap);
     const rssGame = getProcessTreeRssMb(chromePid);
     await cdp.screenshot(path.join(capDir, `${TAG}-${name}-${gameTag}.png`));
 
@@ -748,16 +722,21 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
     const out = {
       startupToControllableMs: Number(startupToControllableMs.toFixed(1)),
       networkTransferBytesThroughGameStart: bytesThroughGameStart,
-      inputToMotionCanvasCommitMs: statsOf(motionCommitLatencies),
-      inputToMotionRafMs: statsOf(motionRafLatencies),
+      inputToNextImageProxyNote: 'Proxy metric: time from CDP keyDown to next distinct canvas body image (not proven per-key motion).',
+      inputToNextImageProxyCanvasCommitMs: statsOf(nextImageProxyCommitLatencies),
+      inputToNextImageProxyRafMs: statsOf(nextImageProxyRafLatencies),
       ...gSummary,
       chromeRssMb: rssGame,
       clipPath,
     };
     console.log(`3D Game ${gameTag} (${name}):`, JSON.stringify({
-      mips: out.avgMips, guestFps: out.avgGuestFps, distinctFps: out.distinctSceneFps,
+      mips: out.avgMips, guestFlushFps: out.avgGuestFlushFps,
+      sustainedDistinctFps: out.sustainedDistinctSceneFps,
+      interChangeBurstFps: out.interChangeBurstFps,
+      canvasRefreshFps: out.avgCanvasRefreshFps,
       frameP50: out.frameTimeMs.median, frameP95: out.frameTimeMs.p95,
-      motionP50: out.inputToMotionCanvasCommitMs.median,
+      boundaryStallsMs: out.boundaryStallsMs,
+      nextImageProxyP50: out.inputToNextImageProxyCanvasCommitMs.median,
     }));
     return out;
   }

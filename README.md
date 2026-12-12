@@ -15,7 +15,7 @@ This repository is **source-only**. It does not include any TempleOS ISO, disk i
 
 ## Quick Start (No Guest Assets Required)
 
-Requires **Node.js 20+**. All unit, SMC invalidation, loop-batching parity, differential fuzz, x87, VGA, device, TOSNAP v1/v2 snapshot, pager, bridge-hardening, and chunked-disk tests run offline with zero guest images:
+Requires **Node.js 20+**. All 59 asset-free unit, block-chain collision, SMC invalidation, loop-batching parity, lifecycle race, differential fuzz, x87, VGA register/flush, device, TOSNAP v1/v2 streaming snapshot, pager, bridge-hardening, benchmark-stats, and chunked-disk tests run offline with zero guest images:
 
 ```bash
 npm test
@@ -86,7 +86,7 @@ Browser URL query parameters for testing:
 
 - **Portable mode (no COOP/COEP required):** The standalone browser demo serves full TOSNAP v1 snapshots (~9.8 MiB gzip for 256 MiB RAM, ~50 s cold on 1.6 Mbps Slow 4G) without requiring cross-origin isolation headers.
 - **Optional demand-paged RAM (TOSNAP v2):** Embedding hosts that can serve `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` can supply a `SharedArrayBuffer` `pageChannel` via `src/core/snapshot-pages.js` to split snapshots into a smaller boot working set plus SHA-256-verified 128 KiB cold RAM groups. Older v1-only readers reject TOSNAP v2 snapshots cleanly.
-- **CPU, memory, games, and browser coverage:** Active unsuspended idle uses ~56% of one worker core (~65% renderer) at full 1.00x real-time 30 Hz shell refresh (~0.1% paused); unmodified 3D games run at ~1.1-1.8 guest FPS (~51-53 MIPS) due to single-core software rasterization; Safari/WebKit, Firefox, and physical mobile handsets remain untested. See [BENCHMARKS.md](./BENCHMARKS.md) and [COMPATIBILITY.md](./COMPATIBILITY.md) for measured data.
+- **CPU, memory, games, and browser coverage:** Active unsuspended idle uses ~53.5-55.3% of one worker core (~63.8-79.9% renderer) at full 1.00x real-time 30 Hz shell refresh (~0.1% paused); unmodified 3D games run at ~1.04-1.48 guest flush FPS (~1.09-2.26 sustained distinct FPS over 10 s windows, ~50-51 MIPS) due to single-core software rasterization; Safari/WebKit, Firefox, and physical mobile handsets remain untested. See [BENCHMARKS.md](./BENCHMARKS.md) and [COMPATIBILITY.md](./COMPATIBILITY.md) for measured data.
 
 ## Documentation
 

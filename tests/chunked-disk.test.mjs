@@ -87,7 +87,10 @@ test('ChunkedCowDisk: zero chunks, SHA-256 verification, LRU eviction, coalescin
   await p1;
 
   // Read-ahead after chunk 0 should have started fetching chunk 1 in background
-  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(disk.readAheadStarted >= 1, 'read-ahead should start for chunk 1');
+  if (disk.inFlight.has(1)) {
+    await disk.inFlight.get(1).promise;
+  }
   assert.equal(disk.readSector(7, sec), true);
   assert.equal(sec[0], 0);
   assert.equal(sec[1], 7);

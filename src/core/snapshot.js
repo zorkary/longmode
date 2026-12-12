@@ -36,43 +36,129 @@ async function sha256Hex(bytes) {
   return hex;
 }
 
+const DEFAULT_MAX_GUNZIP_BYTES = 600 * 1024 * 1024;
+
+function makeAbortError() {
+  const err = new Error('Decompression aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function makeSizeError(message) {
+  const err = new Error(message);
+  err.code = 'ERR_DECOMPRESS_SIZE';
+  return err;
+}
+
 /**
- * Decompress a gzip Uint8Array using native DecompressionStream('gzip').
+ * Stream-decompress a gzip Uint8Array into a bounded output buffer using native
+ * DecompressionStream('gzip'), avoiding duplicate chunks[] + join copies.
  */
-export async function gunzipBytes(gzBytes) {
+export async function gunzipBytes(
+  gzBytes,
+  { expectedBytes = null, maxBytes = DEFAULT_MAX_GUNZIP_BYTES, signal = null } = {},
+) {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('DecompressionStream is not available in this runtime');
   }
+  if (signal?.aborted) {
+    throw makeAbortError();
+  }
+  const src = gzBytes instanceof Uint8Array ? gzBytes : new Uint8Array(gzBytes);
+  const limit = expectedBytes !== null ? Math.min(maxBytes, expectedBytes) : maxBytes;
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new Error(`Invalid decompression limit: ${limit}`);
+  }
+
+  let initialCap;
+  if (expectedBytes !== null) {
+    initialCap = expectedBytes;
+  } else {
+    let hint = 0;
+    if (src.byteLength >= 18) {
+      hint = (
+        src[src.byteLength - 4] |
+        (src[src.byteLength - 3] << 8) |
+        (src[src.byteLength - 2] << 16) |
+        (src[src.byteLength - 1] << 24)
+      ) >>> 0;
+    }
+    const safeHintCap = Math.min(limit, Math.max(262_144, src.byteLength * 32));
+    initialCap = (hint > 0 && hint <= safeHintCap)
+      ? hint
+      : Math.min(limit, Math.max(65_536, src.byteLength * 4));
+  }
+
+  let out = new Uint8Array(initialCap);
+  let offset = 0;
+
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();
-  const writePromise = writer.write(gzBytes).then(() => writer.close());
+  const writePromise = writer.write(src).then(() => writer.close());
+  // Prevent unhandledRejection when corrupt/aborted input errors the readable side first
+  writePromise.catch(() => {});
 
   const reader = ds.readable.getReader();
-  const chunks = [];
-  let total = 0;
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
-  }
-  await writePromise;
+  const onAbort = signal
+    ? () => {
+        reader.cancel().catch(() => {});
+        writer.abort().catch(() => {});
+      }
+    : null;
+  if (signal) signal.addEventListener('abort', onAbort, { once: true });
 
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.byteLength;
+  try {
+    while (true) {
+      if (signal?.aborted) throw makeAbortError();
+      const { value, done } = await reader.read();
+      if (done) break;
+      const nextEnd = offset + value.byteLength;
+      if (nextEnd > limit) {
+        throw makeSizeError(`Decompressed size exceeds limit (${limit} bytes)`);
+      }
+      if (nextEnd > out.byteLength) {
+        let nextCap = out.byteLength || 65_536;
+        while (nextCap < nextEnd) {
+          nextCap = Math.min(limit, Math.max(nextEnd, nextCap * 2));
+        }
+        const grown = new Uint8Array(nextCap);
+        grown.set(out.subarray(0, offset), 0);
+        out = grown;
+      }
+      out.set(value, offset);
+      offset = nextEnd;
+    }
+    await writePromise;
+    if (signal?.aborted) throw makeAbortError();
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    await writer.abort().catch(() => {});
+    await writePromise.catch(() => {});
+    if (signal?.aborted) throw makeAbortError();
+    throw err;
+  } finally {
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    reader.releaseLock();
   }
-  return out;
+
+  if (expectedBytes !== null && offset !== expectedBytes) {
+    throw makeSizeError(`Decompressed size mismatch: expected ${expectedBytes}, got ${offset}`);
+  }
+  return offset === out.byteLength ? out : out.slice(0, offset);
 }
 
 /**
  * Detect gzip magic (0x1f 0x8b) and decompress transparently if gzipped.
  */
-export async function maybeGunzip(bytes) {
+export async function maybeGunzip(bytes, opts = undefined) {
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    return gunzipBytes(bytes);
+    return gunzipBytes(bytes, opts);
+  }
+  if (opts?.expectedBytes !== undefined && opts.expectedBytes !== null && bytes.byteLength !== opts.expectedBytes) {
+    throw makeSizeError(`Payload size mismatch: expected ${opts.expectedBytes}, got ${bytes.byteLength}`);
+  }
+  if (opts?.maxBytes !== undefined && bytes.byteLength > opts.maxBytes) {
+    throw makeSizeError(`Payload size exceeds limit (${opts.maxBytes} bytes)`);
   }
   return bytes;
 }

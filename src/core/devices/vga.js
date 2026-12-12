@@ -165,18 +165,18 @@ export class VgaDevice {
     this.dacReadComp = 0;
     this.miscOutput = 0xe3;
 
-    this._rebuildPalette();
+    this._rebuildPalette(true);
     this.dirty = true;
     this.allDirty = true;
     this.writeCount = 0;
     this.guestFrameFlushes = 0;
     this._planesMaskSeen = 0;
-    this.frameVersion++;
   }
 
-  _rebuildPalette() {
+  _rebuildPalette(force = false) {
     const colorSelect = this.attr[0x14];
     const p54Mode = (this.attr[0x10] & 0x80) !== 0;
+    let changed = force;
     for (let i = 0; i < 16; i++) {
       let dacIdx = this.attr[i] & 0x3f;
       if (p54Mode) {
@@ -187,11 +187,17 @@ export class VgaDevice {
       const g = expand6To8(this.dac[dacIdx * 3 + 1]);
       const b = expand6To8(this.dac[dacIdx * 3 + 2]);
       // Little-endian RGBA in Uint32Array: [R, G, B, A] -> (A<<24)|(B<<16)|(G<<8)|R
-      this.paletteRgba32[i] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+      const rgba = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+      if (this.paletteRgba32[i] !== rgba) {
+        this.paletteRgba32[i] = rgba;
+        changed = true;
+      }
     }
-    this.dirty = true;
-    this.allDirty = true;
-    this.frameVersion++;
+    if (changed) {
+      this.dirty = true;
+      this.allDirty = true;
+      this.frameVersion++;
+    }
   }
 
   _markOffsetDirty(off) {
@@ -386,9 +392,14 @@ export class VgaDevice {
           this.attrIndex = v;
         } else {
           const idx = this.attrIndex & 0x1f;
+          const prev = this.attr[idx];
           this.attr[idx] = v;
           if (idx < 16 || idx === 0x10 || idx === 0x14) {
-            this._rebuildPalette();
+            this._rebuildPalette(false);
+          } else if (idx === 0x12 && (prev & 0x0f) !== (v & 0x0f)) {
+            this.dirty = true;
+            this.allDirty = true;
+            this.frameVersion++;
           }
         }
         this.attrFlipFlop = !this.attrFlipFlop;
@@ -419,8 +430,10 @@ export class VgaDevice {
         break;
       }
       case 0x3c6:
-        this.dacMask = v;
-        this._rebuildPalette();
+        if (this.dacMask !== v) {
+          this.dacMask = v;
+          this._rebuildPalette(false);
+        }
         break;
       case 0x3c7:
         this.dacReadIndex = v;
@@ -432,15 +445,21 @@ export class VgaDevice {
         this.dacWriteComp = 0;
         this.dacState = 0x00;
         break;
-      case 0x3c9:
-        this.dac[this.dacWriteIndex * 3 + this.dacWriteComp] = v & 0x3f;
+      case 0x3c9: {
+        const slot = this.dacWriteIndex * 3 + this.dacWriteComp;
+        const c6 = v & 0x3f;
+        const changed = this.dac[slot] !== c6;
+        this.dac[slot] = c6;
         this.dacWriteComp++;
         if (this.dacWriteComp >= 3) {
           this.dacWriteComp = 0;
           this.dacWriteIndex = (this.dacWriteIndex + 1) & 0xff;
-          this._rebuildPalette();
+          this._rebuildPalette(false);
+        } else if (changed) {
+          this._rebuildPalette(false);
         }
         break;
+      }
       case 0x3ce:
         this.gcIndex = v;
         break;
@@ -452,11 +471,27 @@ export class VgaDevice {
         this.crtcIndex = v;
         break;
       case 0x3b5:
-      case 0x3d5:
-        this.crtc[this.crtcIndex & 0x1f] = v;
-        this.dirty = true;
-        this.allDirty = true;
+      case 0x3d5: {
+        const idx = this.crtcIndex & 0x1f;
+        const prev = this.crtc[idx];
+        this.crtc[idx] = v;
+        if (idx === 0x0c || idx === 0x0d) {
+          if (prev !== v) {
+            this.dirty = true;
+            this.allDirty = true;
+            this.frameVersion++;
+          }
+        } else if (idx === 0x13) {
+          const prevStride = (prev * 2) || VGA_STRIDE;
+          const nextStride = (v * 2) || VGA_STRIDE;
+          if (prevStride !== nextStride) {
+            this.dirty = true;
+            this.allDirty = true;
+            this.frameVersion++;
+          }
+        }
         break;
+      }
       case 0x3ba:
       case 0x3da:
         this.featureControl = v;
@@ -467,12 +502,10 @@ export class VgaDevice {
   }
 
   /**
-   * Render current 640x480 4-plane VGA memory into RGBA Uint8ClampedArray (640*480*4).
-   * Only re-decodes dirty scanlines into the persistent master backbuffer, then
-   * copies into outRgba via fast native TypedArray.set.
+   * Synchronize dirty scanlines into the persistent 640x480 master RGBA backbuffer.
+   * Returns true iff at least one visible RGBA pixel changed in `_masterRgba32`.
    */
-  renderRgba(outRgba) {
-    const out32 = new Uint32Array(outRgba.buffer, outRgba.byteOffset, VGA_WIDTH * VGA_HEIGHT);
+  syncRgba() {
     const master = this._masterRgba32;
     const pal = this.paletteRgba32;
     const planes = this.planes;
@@ -490,6 +523,7 @@ export class VgaDevice {
     const m2 = (planeMask & 4) ? 0xff : 0;
     const m3 = (planeMask & 8) ? 0xff : 0;
 
+    let diff = 0;
     if (forceAll || this.dirty) {
       for (let y = 0; y < VGA_HEIGHT; y++) {
         if (!forceAll && dirtyRows[y] === 0) continue;
@@ -505,17 +539,23 @@ export class VgaDevice {
 
           if ((b0 | b1 | b2 | b3) === 0) {
             const c0 = pal[0];
+            diff |= (master[dst] ^ c0) | (master[dst + 1] ^ c0) | (master[dst + 2] ^ c0) | (master[dst + 3] ^ c0) |
+                    (master[dst + 4] ^ c0) | (master[dst + 5] ^ c0) | (master[dst + 6] ^ c0) | (master[dst + 7] ^ c0);
             master[dst] = c0; master[dst + 1] = c0; master[dst + 2] = c0; master[dst + 3] = c0;
             master[dst + 4] = c0; master[dst + 5] = c0; master[dst + 6] = c0; master[dst + 7] = c0;
           } else {
-            master[dst]     = pal[((b0 >>> 7) & 1) | (((b1 >>> 7) & 1) << 1) | (((b2 >>> 7) & 1) << 2) | (((b3 >>> 7) & 1) << 3)];
-            master[dst + 1] = pal[((b0 >>> 6) & 1) | (((b1 >>> 6) & 1) << 1) | (((b2 >>> 6) & 1) << 2) | (((b3 >>> 6) & 1) << 3)];
-            master[dst + 2] = pal[((b0 >>> 5) & 1) | (((b1 >>> 5) & 1) << 1) | (((b2 >>> 5) & 1) << 2) | (((b3 >>> 5) & 1) << 3)];
-            master[dst + 3] = pal[((b0 >>> 4) & 1) | (((b1 >>> 4) & 1) << 1) | (((b2 >>> 4) & 1) << 2) | (((b3 >>> 4) & 1) << 3)];
-            master[dst + 4] = pal[((b0 >>> 3) & 1) | (((b1 >>> 3) & 1) << 1) | (((b2 >>> 3) & 1) << 2) | (((b3 >>> 3) & 1) << 3)];
-            master[dst + 5] = pal[((b0 >>> 2) & 1) | (((b1 >>> 2) & 1) << 1) | (((b2 >>> 2) & 1) << 2) | (((b3 >>> 2) & 1) << 3)];
-            master[dst + 6] = pal[((b0 >>> 1) & 1) | (((b1 >>> 1) & 1) << 1) | (((b2 >>> 1) & 1) << 2) | (((b3 >>> 1) & 1) << 3)];
-            master[dst + 7] = pal[(b0 & 1)         | ((b1 & 1) << 1)         | ((b2 & 1) << 2)         | ((b3 & 1) << 3)];
+            const c0 = pal[((b0 >>> 7) & 1) | (((b1 >>> 7) & 1) << 1) | (((b2 >>> 7) & 1) << 2) | (((b3 >>> 7) & 1) << 3)];
+            const c1 = pal[((b0 >>> 6) & 1) | (((b1 >>> 6) & 1) << 1) | (((b2 >>> 6) & 1) << 2) | (((b3 >>> 6) & 1) << 3)];
+            const c2 = pal[((b0 >>> 5) & 1) | (((b1 >>> 5) & 1) << 1) | (((b2 >>> 5) & 1) << 2) | (((b3 >>> 5) & 1) << 3)];
+            const c3 = pal[((b0 >>> 4) & 1) | (((b1 >>> 4) & 1) << 1) | (((b2 >>> 4) & 1) << 2) | (((b3 >>> 4) & 1) << 3)];
+            const c4 = pal[((b0 >>> 3) & 1) | (((b1 >>> 3) & 1) << 1) | (((b2 >>> 3) & 1) << 2) | (((b3 >>> 3) & 1) << 3)];
+            const c5 = pal[((b0 >>> 2) & 1) | (((b1 >>> 2) & 1) << 1) | (((b2 >>> 2) & 1) << 2) | (((b3 >>> 2) & 1) << 3)];
+            const c6 = pal[((b0 >>> 1) & 1) | (((b1 >>> 1) & 1) << 1) | (((b2 >>> 1) & 1) << 2) | (((b3 >>> 1) & 1) << 3)];
+            const c7 = pal[(b0 & 1)         | ((b1 & 1) << 1)         | ((b2 & 1) << 2)         | ((b3 & 1) << 3)];
+            diff |= (master[dst] ^ c0) | (master[dst + 1] ^ c1) | (master[dst + 2] ^ c2) | (master[dst + 3] ^ c3) |
+                    (master[dst + 4] ^ c4) | (master[dst + 5] ^ c5) | (master[dst + 6] ^ c6) | (master[dst + 7] ^ c7);
+            master[dst] = c0; master[dst + 1] = c1; master[dst + 2] = c2; master[dst + 3] = c3;
+            master[dst + 4] = c4; master[dst + 5] = c5; master[dst + 6] = c6; master[dst + 7] = c7;
           }
           dst += 8;
         }
@@ -523,7 +563,19 @@ export class VgaDevice {
       this.allDirty = false;
       this.dirty = false;
     }
-    out32.set(master);
+    return diff !== 0;
+  }
+
+  /**
+   * Render current 640x480 4-plane VGA memory into RGBA Uint8ClampedArray (640*480*4).
+   * Only re-decodes dirty scanlines into the persistent master backbuffer, then
+   * copies into outRgba via fast native TypedArray.set.
+   */
+  renderRgba(outRgba) {
+    const changed = this.syncRgba();
+    const out32 = new Uint32Array(outRgba.buffer, outRgba.byteOffset, VGA_WIDTH * VGA_HEIGHT);
+    out32.set(this._masterRgba32);
+    return changed;
   }
 
   /**
@@ -587,9 +639,8 @@ export class VgaDevice {
     } else {
       this.planes.fill(0);
     }
-    this._rebuildPalette();
+    this._rebuildPalette(true);
     this.dirty = true;
     this.allDirty = true;
-    this.frameVersion++;
   }
 }

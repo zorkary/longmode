@@ -65,12 +65,54 @@ try {
   await qmp.connect();
   console.log('Connected to QMP.');
 
+  function parseIrq14(irqText) {
+    const m = irqText.match(/^\s*14:\s*(\d+)/m);
+    return m ? Number(m[1]) : 0;
+  }
+
+  function isQuiescentPic(picText) {
+    const isrs = [...picText.matchAll(/isr=([0-9a-f]{2})/gi)].map((m) => m[1].toLowerCase());
+    return isrs.length >= 2 && isrs.every((v) => v === '00');
+  }
+
+  async function waitForQuiescentPrompt(maxWaitMs = 30000) {
+    // 1. Wait until boot disk I/O (including AutoComplete) has completely settled (IRQ14 unchanged for 1.5s)
+    const deadline = Date.now() + maxWaitMs;
+    let prevIrq14 = parseIrq14(await qmp.hmp('info irq'));
+    let stableChecks = 0;
+    while (Date.now() < deadline) {
+      await sleep(750);
+      const curIrq14 = parseIrq14(await qmp.hmp('info irq'));
+      if (curIrq14 === prevIrq14) {
+        stableChecks++;
+        if (stableChecks >= 2) break;
+      } else {
+        stableChecks = 0;
+        prevIrq14 = curIrq14;
+      }
+    }
+    // 2. Stop at a quiescent idle point (HLT=1, no active PIC ISR)
+    for (let attempt = 0; attempt < 25; attempt++) {
+      await qmp.execute('stop');
+      const [regs, pic] = await Promise.all([
+        qmp.hmp('info registers -a'),
+        qmp.hmp('info pic'),
+      ]);
+      if (/HLT=1/.test(regs) && isQuiescentPic(pic)) {
+        return;
+      }
+      await qmp.execute('cont');
+      await sleep(80);
+    }
+    await qmp.execute('stop');
+  }
+
   async function bootToCleanPrompt() {
     await sleep(2500);
     await qmp.sendKey(['1']); // Drive C from TempleOS Boot Loader
     await sleep(8000);        // Boot kernel, Adam, AutoComplete, and Tip of the Day
     await qmp.sendKey(['n']); // Answer "Take Tour(y or n)?" -> NO
-    await sleep(2500);        // Settle cleanly at interactive C:/Home> prompt
+    await sleep(2500);        // Allow Tour dismissal before checking disk quiescence
   }
 
   if (mode === 'first-boot') {
@@ -91,8 +133,8 @@ try {
     await qmp.execute('quit');
   } else if (mode === 'capture') {
     await bootToCleanPrompt();
-    await qmp.execute('stop');
-    console.log('Guest paused via QMP stop.');
+    await waitForQuiescentPrompt();
+    console.log('Guest paused at quiescent prompt via QMP stop.');
 
     // Capture reference screenshot at exact snapshot instant
     await snap(qmp, `qemu-snapshot${suffix}`);

@@ -37,6 +37,8 @@ if (yieldChannel) {
     yieldPending = false;
     tick();
   };
+  yieldChannel.port1.unref?.();
+  yieldChannel.port2.unref?.();
 }
 
 // Bounded transferable frame buffer pool (2 buffers max)
@@ -45,6 +47,7 @@ let lastPostedFrameVersion = -1;
 let lastPostedGuestFlushes = -1;
 let lastFramePostWallMs = 0;
 let framesSentInWindow = 0;
+let framesSkippedNoopInWindow = 0;
 
 // Real-time pacing & performance counters
 let lastWallMs = 0;
@@ -121,24 +124,37 @@ function postError(err) {
 
 function maybeSendFrame(force = false) {
   if (!vm || disposed) return false;
-  const guestFlushed = vm.vga.guestFrameFlushes !== lastPostedGuestFlushes;
-  if (!force && !guestFlushed && vm.vga.frameVersion === lastPostedFrameVersion) return false;
+  const vga = vm.vga;
+  const guestFlushed = vga.guestFrameFlushes !== lastPostedGuestFlushes;
+  const versionChanged = vga.frameVersion !== lastPostedFrameVersion;
+  if (!force && !versionChanged) {
+    if (guestFlushed) {
+      lastPostedGuestFlushes = vga.guestFrameFlushes;
+      framesSkippedNoopInWindow++;
+    }
+    return false;
+  }
   const now = performance.now();
   // Immediately ship newly completed guest frame flushes (eliminates up to 16ms presentation lag);
-  // keep 60 Hz pacing for intermediate partial writes.
+  // keep 60 Hz pacing for intermediate partial writes / register-only updates.
   if (!force && !guestFlushed && (now - lastFramePostWallMs) < 16) return false;
   if (framePool.length === 0) return false; // bounded backpressure: wait for host to return a buffer
 
+  const pixelsChanged = vga.syncRgba();
+  lastPostedFrameVersion = vga.frameVersion;
+  lastPostedGuestFlushes = vga.guestFrameFlushes;
+  if (!force && !pixelsChanged) {
+    framesSkippedNoopInWindow++;
+    return false;
+  }
+
   const buf = framePool.pop();
-  const out = new Uint8ClampedArray(buf);
-  vm.vga.renderRgba(out);
-  lastPostedFrameVersion = vm.vga.frameVersion;
-  lastPostedGuestFlushes = vm.vga.guestFrameFlushes;
+  new Uint32Array(buf).set(vga._masterRgba32);
   lastFramePostWallMs = now;
   framesSentInWindow++;
 
   let keyLatencyMs = null;
-  if (pendingKeySentAt > 0 && vm.vga.frameVersion > pendingKeyVgaVersion) {
+  if (pendingKeySentAt > 0 && vga.frameVersion > pendingKeyVgaVersion) {
     keyLatencyMs = Math.max(0, performance.now() - pendingKeySentAt);
     lastKeyLatencyMs = keyLatencyMs;
     pendingKeySentAt = 0;
@@ -150,8 +166,8 @@ function maybeSendFrame(force = false) {
       buffer: buf,
       width: VGA_WIDTH,
       height: VGA_HEIGHT,
-      frameVersion: vm.vga.frameVersion,
-      vgaWrites: vm.vga.writeCount,
+      frameVersion: vga.frameVersion,
+      vgaWrites: vga.writeCount,
       keyLatencyMs,
     },
     [buf],
@@ -180,6 +196,7 @@ function maybeSendStats(nowMs) {
     ips: dInstr / dtSec,
     fps: guestFps,
     canvasFps,
+    framesSkippedNoop: framesSkippedNoopInWindow,
     virtualTimeRatio: dVirtMs / dtMs,
     workerCpuPct,
     activeMsInWindow: dActiveMs,
@@ -197,6 +214,7 @@ function maybeSendStats(nowMs) {
   lastStatsActiveNs = vm.activeTimeNs;
   lastStatsHaltedNs = vm.haltedTimeNs;
   framesSentInWindow = 0;
+  framesSkippedNoopInWindow = 0;
   wallBusyMsInWindow = 0;
 }
 
@@ -258,9 +276,10 @@ function tick() {
     if (pendingChunk >= 0) {
       awaitingDisk = true;
       const gen = workerGen;
-      vm.fulfillPendingDiskRead().then(
+      const localVm = vm;
+      localVm.fulfillPendingDiskRead().then(
         () => {
-          if (disposed || gen !== workerGen) return;
+          if (disposed || gen !== workerGen || vm !== localVm) return;
           awaitingDisk = false;
           if (running && !disposed) {
             lastWallMs = performance.now();
@@ -268,7 +287,7 @@ function tick() {
           }
         },
         (err) => {
-          if (disposed || gen !== workerGen) return;
+          if (disposed || gen !== workerGen || vm !== localVm) return;
           awaitingDisk = false;
           postError(err);
         },
@@ -307,6 +326,7 @@ function startLoop() {
   lastStatsActiveNs = vm.activeTimeNs;
   lastStatsHaltedNs = vm.haltedTimeNs;
   framesSentInWindow = 0;
+  framesSkippedNoopInWindow = 0;
   wallBusyMsInWindow = 0;
   scheduleNext(0);
 }
@@ -328,8 +348,13 @@ self.onmessage = async (event) => {
     switch (msg.type) {
       case 'init': {
         workerGen = ((workerGen + 1) >>> 0) || 1;
+        const gen = workerGen;
         awaitingDisk = false;
         stopLoop();
+        if (vm) {
+          vm.dispose();
+          vm = null;
+        }
         disposed = false;
         resetTrafficBudgets();
         const reqSlowdown = Number(msg.workerSlowdown);
@@ -337,92 +362,126 @@ self.onmessage = async (event) => {
         if (framePool.length === 0) {
           framePool = [new ArrayBuffer(FRAME_BYTES), new ArrayBuffer(FRAME_BYTES)];
         }
-        vm = new TempleMachine({
+        let localVm = null;
+        localVm = new TempleMachine({
           deterministic: Boolean(msg.deterministic),
           readSnapshotPage: msg.pageChannel
-            ? sharedPageReader(msg.pageChannel, request => self.postMessage(request))
+            ? sharedPageReader(msg.pageChannel, request => {
+              if (!disposed && vm === localVm) self.postMessage(request);
+            })
             : null,
-          onBridgeMessage: emitBoundedBridge,
-          onSpeakerChange: emitBoundedSpeaker,
+          onBridgeMessage: (text) => {
+            if (disposed || vm !== localVm) return;
+            emitBoundedBridge(text);
+          },
+          onSpeakerChange: (st) => {
+            if (disposed || vm !== localVm) return;
+            emitBoundedSpeaker(st);
+          },
           onSystemReset: () => {
-            if (!vm || disposed) return;
+            if (disposed || vm !== localVm) return;
             const wasRunning = running;
             workerGen = ((workerGen + 1) >>> 0) || 1;
+            const resetGen = workerGen;
             awaitingDisk = false;
             stopLoop();
-            const gen = workerGen;
-            vm.restoreFromLoadedSnapshot().then(() => {
-              if (disposed || gen !== workerGen || !vm) return;
+            localVm.restoreFromLoadedSnapshot().then((applied) => {
+              if (disposed || resetGen !== workerGen || vm !== localVm || !applied) return;
               resetTrafficBudgets();
               virtualCarryNs = 0;
               lastPostedFrameVersion = -1;
               lastPostedGuestFlushes = -1;
               maybeSendFrame(true);
               if (wasRunning) startLoop();
-            }, postError);
+            }, (err) => {
+              if (disposed || resetGen !== workerGen || vm !== localVm) return;
+              postError(err);
+            });
           },
         });
-        const snapBytes = new Uint8Array(msg.snapshot);
-        let diskBackend = null;
-        if (msg.diskManifest) {
-          diskBackend = new ChunkedCowDisk({
-            manifest: msg.diskManifest,
-            baseUrl: msg.diskBaseUrl || '/snapshots/disk-chunks',
-            maxCacheBytes: msg.maxDiskCacheBytes || (16 * 1024 * 1024),
-            readAhead: msg.diskReadAhead ?? 1,
+        vm = localVm;
+        try {
+          const snapBytes = new Uint8Array(msg.snapshot);
+          let diskBackend = null;
+          if (msg.diskManifest) {
+            diskBackend = new ChunkedCowDisk({
+              manifest: msg.diskManifest,
+              baseUrl: msg.diskBaseUrl || '/snapshots/disk-chunks',
+              maxCacheBytes: msg.maxDiskCacheBytes || (16 * 1024 * 1024),
+              readAhead: msg.diskReadAhead ?? 1,
+            });
+          } else if (msg.disk) {
+            diskBackend = new Uint8Array(msg.disk);
+          }
+          const initInfo = await localVm.init(snapBytes, diskBackend, { verifyHash: true });
+          if (disposed || gen !== workerGen || vm !== localVm || !initInfo) {
+            localVm.dispose();
+            break;
+          }
+          lastPostedFrameVersion = -1;
+          lastPostedGuestFlushes = -1;
+          self.postMessage({
+            type: 'ready',
+            header: {
+              guest: initInfo.header.guest,
+              ramSize: initInfo.header.ramSize,
+              formatVersion: initInfo.header.formatVersion,
+            },
+            initTiming: {
+              parseMs: initInfo.parseMs,
+              restoreMs: initInfo.restoreMs,
+              totalMs: initInfo.totalMs,
+            },
           });
-        } else if (msg.disk) {
-          diskBackend = new Uint8Array(msg.disk);
+          maybeSendFrame(true);
+          if (msg.autoStart !== false) startLoop();
+        } catch (err) {
+          if (disposed || gen !== workerGen || vm !== localVm) {
+            localVm.dispose();
+            break;
+          }
+          postError(err);
         }
-        const initInfo = await vm.init(snapBytes, diskBackend, { verifyHash: true });
-        lastPostedFrameVersion = -1;
-        lastPostedGuestFlushes = -1;
-        self.postMessage({
-          type: 'ready',
-          header: {
-            guest: initInfo.header.guest,
-            ramSize: initInfo.header.ramSize,
-            formatVersion: initInfo.header.formatVersion,
-          },
-          initTiming: {
-            parseMs: initInfo.parseMs,
-            restoreMs: initInfo.restoreMs,
-            totalMs: initInfo.totalMs,
-          },
-        });
-        maybeSendFrame(true);
-        if (msg.autoStart !== false) startLoop();
         break;
       }
 
       case 'pause':
+        if (disposed) break;
         stopLoop();
         self.postMessage({ type: 'paused' });
         break;
 
       case 'resume':
+        if (disposed || !vm) break;
         startLoop();
         self.postMessage({ type: 'resumed' });
         break;
 
-      case 'reset':
-        if (vm) {
+      case 'reset': {
+        const localVm = vm;
+        if (localVm && !disposed) {
           const wasRunning = running;
           workerGen = ((workerGen + 1) >>> 0) || 1;
+          const gen = workerGen;
           awaitingDisk = false;
           stopLoop();
-          const gen = workerGen;
-          await vm.restoreFromLoadedSnapshot();
-          if (disposed || gen !== workerGen || !vm) break;
-          resetTrafficBudgets();
-          virtualCarryNs = 0;
-          lastPostedFrameVersion = -1;
-          lastPostedGuestFlushes = -1;
-          maybeSendFrame(true);
-          if (wasRunning) startLoop();
-          self.postMessage({ type: 'resetDone' });
+          try {
+            const applied = await localVm.restoreFromLoadedSnapshot();
+            if (disposed || gen !== workerGen || vm !== localVm || !applied) break;
+            resetTrafficBudgets();
+            virtualCarryNs = 0;
+            lastPostedFrameVersion = -1;
+            lastPostedGuestFlushes = -1;
+            maybeSendFrame(true);
+            if (wasRunning) startLoop();
+            self.postMessage({ type: 'resetDone' });
+          } catch (err) {
+            if (disposed || gen !== workerGen || vm !== localVm) break;
+            postError(err);
+          }
         }
         break;
+      }
 
       case 'keyDown':
         if (vm) {
@@ -457,7 +516,7 @@ self.onmessage = async (event) => {
         break;
 
       case 'returnFrameBuffer':
-        if (msg.buffer instanceof ArrayBuffer && msg.buffer.byteLength === FRAME_BYTES && framePool.length < 2) {
+        if (!disposed && msg.buffer instanceof ArrayBuffer && msg.buffer.byteLength === FRAME_BYTES && framePool.length < 2) {
           framePool.push(msg.buffer);
         }
         break;
@@ -479,6 +538,6 @@ self.onmessage = async (event) => {
         break;
     }
   } catch (err) {
-    postError(err);
+    if (!disposed) postError(err);
   }
 };
