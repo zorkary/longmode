@@ -1846,6 +1846,7 @@ export class Cpu {
     this._burstFaultRipHi = curRipHi;
     this._burstExecuted = executed;
     this._saveLazy(lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+    this.mem.virtualTimeNs = this._burstVTimeStartNs + executed * this._burstNsPerInstr;
     this.mem.read64(eaLo, eaHi, this._tmp64);
     return this._tmp64[0];
   }
@@ -1855,6 +1856,7 @@ export class Cpu {
     this._burstFaultRipHi = curRipHi;
     this._burstExecuted = executed;
     this._saveLazy(lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+    this.mem.virtualTimeNs = this._burstVTimeStartNs + executed * this._burstNsPerInstr;
     this.mem.write64(eaLo, eaHi, vLo, vHi);
     const hit = this.mem.smcHit;
     if (hit) this.mem.smcHit = 0;
@@ -1866,6 +1868,7 @@ export class Cpu {
     this._burstFaultRipHi = curRipHi;
     this._burstExecuted = executed;
     this._saveLazy(lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+    this.mem.virtualTimeNs = this._burstVTimeStartNs + executed * this._burstNsPerInstr;
     return this.mem.read32(eaLo, eaHi) | 0;
   }
 
@@ -1874,6 +1877,7 @@ export class Cpu {
     this._burstFaultRipHi = curRipHi;
     this._burstExecuted = executed;
     this._saveLazy(lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+    this.mem.virtualTimeNs = this._burstVTimeStartNs + executed * this._burstNsPerInstr;
     this.mem.write32(eaLo, eaHi, val >>> 0);
     const hit = this.mem.smcHit;
     if (hit) this.mem.smcHit = 0;
@@ -1885,6 +1889,7 @@ export class Cpu {
     this._burstFaultRipHi = curRipHi;
     this._burstExecuted = executed;
     this._saveLazy(lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+    this.mem.virtualTimeNs = this._burstVTimeStartNs + executed * this._burstNsPerInstr;
     return this.mem.read8(eaLo, eaHi);
   }
 
@@ -1893,6 +1898,7 @@ export class Cpu {
     this._burstFaultRipHi = curRipHi;
     this._burstExecuted = executed;
     this._saveLazy(lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+    this.mem.virtualTimeNs = this._burstVTimeStartNs + executed * this._burstNsPerInstr;
     this.mem.write8(eaLo, eaHi, val);
     const hit = this.mem.smcHit;
     if (hit) this.mem.smcHit = 0;
@@ -2551,6 +2557,8 @@ export class Cpu {
    * fast paths, and register-allocated lazy flags.
    */
   _runBurstFast(maxSteps, vTimeStartNs, nsPerInstr) {
+    this._burstVTimeStartNs = vTimeStartNs;
+    this._burstNsPerInstr = nsPerInstr;
     const gprLo = this.gprLo;
     const gprHi = this.gprHi;
     const mem = this.mem;

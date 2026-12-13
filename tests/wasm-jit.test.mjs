@@ -140,3 +140,90 @@ test('Prototype 2 Wasm hot-region compiler learns indirect JMP_R64 targets and m
   assert.equal(jitVm.cpu.gprLo[0], 1500 * 3 + 1500 * 7);
   assert.ok(jitVm.cpu.wasmStats.jitInstr > 500, `expected indirect loop in JIT, got ${jitVm.cpu.wasmStats.jitInstr}`);
 });
+
+test('Prototype 2 verified CR3 identity fast path handles non-identity aliases, PDE write revocation, and demand paging', () => {
+  // 8 MiB RAM with 4-level paging:
+  //   PML4 at 0x20000 (entry 0 -> PDPT at 0x21000, entry 2 -> PDPT_ALIAS at 0x23000 for 0x100_00000000)
+  //   PDPT at 0x21000 (entry 0 -> PD at 0x22000)
+  //   PD   at 0x22000 (entries 0..3 -> 2 MiB identity pages 0x000000, 0x200000, 0x400000, 0x600000)
+  //   PDPT_ALIAS at 0x23000 (entry 0 -> PD at 0x22000, so 0x100_00400000 aliases phys 0x400000!)
+  // Guest runs a hot loop (3000 iters) writing to 0x400000 and reading back through alias 0x100_00400000,
+  // then patches PD[2] (at 0x22010) to remap vAddr 0x400000 -> phys 0x600000, reloads CR3, and reads [0x400000]!
+  const code = new Uint8Array(160).fill(0x90);
+  let p = 0;
+  const emit = (...xs) => { for (const x of xs) code[p++] = x; };
+  emit(0x48, 0xc7, 0xc1, 0xb8, 0x0b, 0x00, 0x00); // mov rcx, 3000
+  emit(0x48, 0xc7, 0xc0, 0x00, 0x00, 0x00, 0x00); // mov rax, 0
+  emit(0x48, 0xc7, 0xc3, 0x00, 0x00, 0x40, 0x00); // mov rbx, 0x400000
+  // mov r8, 0x100_00400000
+  emit(0x49, 0xb8, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01, 0x00, 0x00);
+  const loopOff = p;
+  emit(0x48, 0x89, 0x0b);                         // mov [rbx], rcx        (identity window fast path)
+  emit(0x49, 0x03, 0x00);                         // add rax, [r8]         (non-identity alias via TLB!)
+  emit(0x48, 0xff, 0xc9);                         // dec rcx
+  const rel = loopOff - (p + 2);
+  emit(0x75, rel & 0xff);                         // jnz loop
+  // Patch PD[2] at 0x22010 -> 0x600083 (remap 0x400000 -> phys 0x600000!)
+  emit(0x48, 0xc7, 0xc2, 0x10, 0x20, 0x02, 0x00); // mov rdx, 0x22010
+  emit(0x48, 0xc7, 0x02, 0x83, 0x00, 0x60, 0x00); // mov qword [rdx], 0x600083
+  // Flush TLB via mov r9, cr3; mov cr3, r9 (REX.B=1 -> 0x41)
+  emit(0x41, 0x0f, 0x20, 0xd9);                   // mov r9, cr3
+  emit(0x41, 0x0f, 0x22, 0xd9);                   // mov cr3, r9
+  // Read [0x400000] (now physical 0x600000, pre-seeded with 0x12345678!)
+  emit(0x48, 0x8b, 0x33);                         // mov rsi, [rbx]
+  emit(0xf4);                                     // hlt
+
+  const setupPaged = (wasmMode) => {
+    const mem = new Memory({ ramSize: 8 * 1024 * 1024 });
+    mem.pagingEnabled = true;
+    mem.cr3 = 0x20000;
+    // PML4[0] -> 0x21003, PML4[2] -> 0x23003 (2 * 512 GiB = 0x100_00000000)
+    mem.view.setUint32(0x20000, 0x21003, true);
+    mem.view.setUint32(0x20010, 0x23003, true);
+    // PDPT[0] -> 0x22003, PDPT_ALIAS[0] -> 0x22003
+    mem.view.setUint32(0x21000, 0x22003, true);
+    mem.view.setUint32(0x23000, 0x22003, true);
+    // PD[0..3] -> 2 MiB identity pages
+    for (let i = 0; i < 4; i++) {
+      mem.view.setUint32(0x22000 + i * 8, (i * 0x200000) | 0x83, true);
+    }
+    // Seed phys 0x600000 with sentinel value 0x12345678
+    mem.view.setUint32(0x600000, 0x12345678, true);
+    mem.ram.set(code, 0x10000);
+    mem.flushTlb();
+    const pic = new DualPic();
+    const io = new IoBus({});
+    const cpu = new Cpu({ memory: mem, ioBus: io, pic, wasmMode });
+    cpu.cr3Lo = 0x20000;
+    cpu.cr3Hi = 0;
+    cpu.ripLo = 0x10000;
+    cpu.ripHi = 0;
+    cpu.gprLo[4] = 0x80000;
+    cpu.rflags = 0x202;
+    return { mem, cpu };
+  };
+
+  const jsVm = setupPaged('off');
+  const jitVm = setupPaged('jit');
+  assert.equal(jitVm.mem.identityEnd, 8 * 1024 * 1024, 'expected 8 MiB verified identity window initially');
+  assert.ok((jitVm.mem.identityRangeI32[0] >>> 0) > 0, 'expected nonzero Wasm identity range');
+
+  jsVm.cpu.runBurst(100000, 0, 2);
+  jitVm.cpu.runBurst(100000, 0, 2);
+
+  assertExactParity(jsVm, jitVm, 'jit-identity-window-remap');
+  assert.equal(jitVm.cpu.gprLo[6], 0x12345678, 'remapped [0x400000] must read sentinel from phys 0x600000');
+  assert.equal(jitVm.mem.identityEnd, 0x400000, 'recomputed identity window must stop before remapped PD[2]');
+  assert.ok(jitVm.mem.codeInvalidations >= 1, 'PDE write must trigger ptPages revocation');
+  assert.ok(jitVm.cpu.wasmStats.jitInstr > 5000, `expected hot loop in JIT, got ${jitVm.cpu.wasmStats.jitInstr}`);
+
+  // Verify a PDE write immediately clears identityEnd/identityRangeI32 even before a CR3 reload
+  jitVm.mem.write32(0x22008, 0, 0x400083); // modify PD[1] inside active ptPages
+  assert.equal(jitVm.mem.identityEnd, 0, 'PDE write must immediately revoke identityEnd');
+  assert.equal(jitVm.mem.identityRangeI32[0], 0, 'PDE write must immediately zero Wasm identityRange');
+
+  // Also verify demand-paged mode always disables the identity window (returns 0)
+  jitVm.mem.ensurePage = () => {};
+  assert.equal(jitVm.mem.recomputeIdentityWindow(), 0);
+  assert.equal(jitVm.mem.identityRangeI32[0], 0);
+});

@@ -38,6 +38,7 @@ export function computeWasmLayout(ramSize) {
   const offX87Fsw     = stateBase + 320;  // i32
   const offX87Ftw     = stateBase + 324;  // i32
   const offX87Fcw     = stateBase + 328;  // i32
+  const offIdentityRange = stateBase + 336; // i64: verified contiguous identity-mapped bytes above 0x200000 (0 if unverified/paged)
 
   // Direct-mapped 4096-entry interleaved fast-RAM TLB [stateBase + 4096 .. stateBase + 69632)
   // Each 16-byte entry: +0 = tag64 (vAddr & ~4095n if TLB_FAST_RAM, else 1n), +8 = physPageLo (i32)
@@ -91,7 +92,7 @@ export function computeWasmLayout(ramSize) {
     offLfOp, offLfCin, offLfA, offLfB, offLfRes,
     offExitReason, offExecuted, offTscBase, offNsPerInstr,
     offExitAux0, offExitAux1, offExitSlot, offMapEpoch, offChainGen, offExitBase,
-    offX87Regs, offX87Fsw, offX87Ftw, offX87Fcw,
+    offX87Regs, offX87Fsw, offX87Ftw, offX87Fcw, offIdentityRange,
     offTlbFast,
     offCodePages, offPageEpoch, offCodeLines,
     offOpsPool, opsPoolBytes,

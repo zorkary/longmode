@@ -89,6 +89,11 @@ export class Memory {
     this.onCodePageWrite = null;
     this.onMapChange = null;
 
+    // Verified contiguous identity-mapped fast-RAM range above 0x200000 (0 if unverified or demand-paged)
+    this.identityRangeI32 = new Int32Array(buf, this.wasmLayout.offIdentityRange, 2);
+    this.identityEnd = 0;
+    this.ptPages = new Set();
+
     // Counters
     this.tlbMisses = 0;
     this.codeInvalidations = 0;
@@ -100,7 +105,82 @@ export class Memory {
     this.codeLines.fill(0);
     this.pageEpoch.fill(1);
     this.smcHit = 0;
+    this._clearIdentityWindow();
     this.flushTlb();
+  }
+
+  _clearIdentityWindow() {
+    this.identityEnd = 0;
+    this.identityRangeI32[0] = 0;
+    this.identityRangeI32[1] = 0;
+    this.ptPages.clear();
+  }
+
+  /**
+   * Walk the guest's actual CR3 page tables to prove whether [0x200000 .. identityEnd)
+   * is contiguous, present, writable, identity-mapped fast RAM.
+   * Marks all walked page-table pages in codeLines/ptPages so any guest PTE/PDE write
+   * immediately revokes the window. Always 0 when demand-paged (ensurePage != null).
+   */
+  recomputeIdentityWindow() {
+    this._clearIdentityWindow();
+    if (this.ensurePage || this.ramSize <= 0x200010) return 0;
+
+    if (!this.pagingEnabled) {
+      this.identityEnd = this.ramSize;
+      const range = (this.identityEnd - 0x200010) >>> 0;
+      this.identityRangeI32[0] = range | 0;
+      this.identityRangeI32[1] = 0;
+      return this.identityEnd;
+    }
+
+    if (this.cr3 < 0 || this.cr3 + 4096 > this.ramSize) return 0;
+    const pml4Base = (this.cr3 & ~0xfff) >>> 0;
+    if (pml4Base + 4096 > this.ramSize) return 0;
+    const pml4e = this.physReadU64Parts(pml4Base);
+    if ((pml4e.lo & 3) !== 3 || (pml4e.hi & 0x000fffff) !== 0) return 0;
+    this.ptPages.add(pml4Base >>> 12);
+
+    const pdptBase = (pml4e.lo & ~0xfff) >>> 0;
+    if (pdptBase + 4096 > this.ramSize) return 0;
+    const pdpte = this.physReadU64Parts(pdptBase);
+    if ((pdpte.lo & 3) !== 3 || (pdpte.hi & 0x000fffff) !== 0) return 0;
+    this.ptPages.add(pdptBase >>> 12);
+
+    let verifiedEnd = 0x200000;
+    if (pdpte.lo & 0x80) {
+      // 1 GiB page covering [0 .. 1 GiB)
+      if ((pdpte.lo & 0xc0000000) === 0 && (pdpte.hi & 0x000fffff) === 0) {
+        verifiedEnd = Math.min(this.ramSize, 0x40000000);
+      }
+    } else {
+      const pdBase = (pdpte.lo & ~0xfff) >>> 0;
+      if (pdBase + 4096 > this.ramSize) return 0;
+      this.ptPages.add(pdBase >>> 12);
+      const maxPd = Math.min(512, this.ramSize >>> 21);
+      for (let pdIdx = 1; pdIdx < maxPd; pdIdx++) {
+        const pde = this.physReadU64Parts(pdBase + pdIdx * 8);
+        // Require Present(1), Writable(2), 2MiB PageSize(0x80), hi==0, and exact identity physical base
+        if ((pde.lo & 0x83) !== 0x83 || (pde.hi & 0x000fffff) !== 0) break;
+        if (((pde.lo & 0xffe00000) >>> 0) !== ((pdIdx * 0x200000) >>> 0)) break;
+        verifiedEnd = (pdIdx + 1) * 0x200000;
+      }
+    }
+
+    if (verifiedEnd <= 0x200010) {
+      this.ptPages.clear();
+      return 0;
+    }
+
+    // Protect all walked page-table pages via codeLines so any write to a page table revokes identityEnd immediately!
+    for (const p of this.ptPages) {
+      this.markCodePage(p << 12);
+    }
+    this.identityEnd = Math.min(verifiedEnd, this.ramSize);
+    const range = (this.identityEnd - 0x200010) >>> 0;
+    this.identityRangeI32[0] = range | 0;
+    this.identityRangeI32[1] = 0;
+    return this.identityEnd;
   }
 
   flushTlb() {
@@ -111,6 +191,7 @@ export class Memory {
       tf[(i << 2) | 1] = 0;
     }
     this.mapEpoch = ((this.mapEpoch + 1) >>> 0) || 1;
+    this.recomputeIdentityWindow();
     if (this.onMapChange) this.onMapChange();
   }
 
@@ -123,6 +204,7 @@ export class Memory {
       this.tlbFastI32[(idx << 2) | 1] = 0;
     }
     this.mapEpoch = ((this.mapEpoch + 1) >>> 0) || 1;
+    this.recomputeIdentityWindow();
     if (this.onMapChange) this.onMapChange();
   }
 
@@ -160,6 +242,9 @@ export class Memory {
       const cl = this.codeLines;
       if ((cl[l0 >>> 3] & (1 << (l0 & 7))) === 0 && (l1 === l0 || (cl[l1 >>> 3] & (1 << (l1 & 7))) === 0)) {
         return;
+      }
+      if (this.ptPages.has(page)) {
+        this._clearIdentityWindow();
       }
       this.codePages[page] = 0;
       const base = page << 3;

@@ -80,24 +80,25 @@ const L_FSBASE   = 26; // i64
 const L_GSBASE   = 27; // i64
 const L_TSCBASE  = 28; // i64
 const L_NSPERINS = 29; // i64
-// i32 locals: 30..43
-const L_PC       = 30;
-const L_EXEC     = 31;
-const L_RFLAGS   = 32;
-const L_LFOP     = 33;
-const L_LFCIN    = 34;
-const L_PHYS     = 35;
-const L_EXITRSN  = 36;
-const L_EXITSLOT = 37;
-const L_TMP1     = 38;
-const L_TMP2     = 39;
-const L_X87FSW   = 40;
-const L_X87FTW   = 41;
-const L_X87FCW   = 42;
-const L_TMP3     = 43;
-// f64 locals: 44..45
-const L_F1       = 44;
-const L_F2       = 45;
+const L_IDRANGE  = 30; // i64 (verified contiguous identity-mapped bytes above 0x200000)
+// i32 locals: 31..44
+const L_PC       = 31;
+const L_EXEC     = 32;
+const L_RFLAGS   = 33;
+const L_LFOP     = 34;
+const L_LFCIN    = 35;
+const L_PHYS     = 36;
+const L_EXITRSN  = 37;
+const L_EXITSLOT = 38;
+const L_TMP1     = 39;
+const L_TMP2     = 40;
+const L_X87FSW   = 41;
+const L_X87FTW   = 42;
+const L_X87FCW   = 43;
+const L_TMP3     = 44;
+// f64 locals: 45..46
+const L_F1       = 45;
+const L_F2       = 46;
 
 const R = (idx) => R_BASE + (idx & 15);
 
@@ -869,6 +870,7 @@ export class WasmRegionJit {
         b.i32c(0); b.memOp(OP.I64_LOAD, 3, L.offLfB); b.lset(L_LFB);
         b.i32c(0); b.memOp(OP.I64_LOAD, 3, L.offLfRes); b.lset(L_LFRES);
       }
+      b.i32c(0); b.memOp(OP.I64_LOAD, 3, L.offIdentityRange); b.lset(L_IDRANGE);
       if (usesFs) { b.i32c(0); b.memOp(OP.I64_LOAD, 3, L.offFsBase); b.lset(L_FSBASE); }
       if (usesGs) { b.i32c(0); b.memOp(OP.I64_LOAD, 3, L.offGsBase); b.lset(L_GSBASE); }
       if (usesRdtsc) {
@@ -995,26 +997,19 @@ export class WasmRegionJit {
     };
 
     const emitTlbOrBail = (addrLocal, maxOff, isWrite, instrOff, opRipLo, opRipHi, slot, dExit) => {
-      // Single-check interleaved fast-RAM TLB (1 cache line for tag64+phys, zero tlbFlags load!) + 64-byte codeLines SMC guard
-      b.lget(addrLocal); b.u8(OP.I32_WRAP_I64); b.ltee(L_TMP3); b.i32c(0xfff); b.u8(OP.I32_AND); b.lset(L_TMP1);
-      if (maxOff < 4095) {
-        b.lget(L_TMP1); b.i32c(maxOff); b.u8(OP.I32_GT_U);
-        b.if_(); emitBailAt(instrOff, opRipLo, opRipHi, EXIT_SLOW_OP, slot, dExit + 1); b.end();
-      }
-      // slotOff = (((i32(vAddr >> 32) * 31) ^ (addrLo >>> 12)) & 4095) << 4
-      b.lget(addrLocal); b.i64c32(32); b.u8(OP.I64_SHR_U); b.u8(OP.I32_WRAP_I64);
-      b.i32c(31); b.u8(OP.I32_MUL);
-      b.lget(L_TMP3); b.i32c(12); b.u8(OP.I32_SHR_U);
-      b.u8(OP.I32_XOR); b.i32c(4095); b.u8(OP.I32_AND); b.i32c(4); b.u8(OP.I32_SHL); b.ltee(L_TMP2);
-      // tlbFast.tag64 == (vAddr & ~4095) iff present AND TLB_FAST_RAM
-      b.memOp(OP.I64_LOAD, 3, L.offTlbFast);
-      b.lget(addrLocal); b.i64c(-4096, -1); b.u8(OP.I64_AND); b.u8(OP.I64_NE);
-      b.if_(); emitBailAt(instrOff, opRipLo, opRipHi, EXIT_SLOW_OP, slot, dExit + 1); b.end();
-      // phys = tlbFast.phys | off (same cache line as tag64!)
-      b.lget(L_TMP2); b.memOp(OP.I32_LOAD, 2, L.offTlbFast + 8);
-      b.lget(L_TMP1); b.u8(OP.I32_OR); b.lset(L_PHYS);
+      // 3-op verified identity-mapped fast-RAM check [0x200000 .. identityEnd - 8) (0 when unverified/paged!),
+      // falling back cleanly to 4096-entry software TLB for <2 MiB, VGA, MMIO, or non-identity aliases!
+      b.lget(addrLocal); b.i64c(0x200000, 0); b.u8(OP.I64_SUB);
+      b.lget(L_IDRANGE); b.u8(OP.I64_LT_U);
+      b.if_();
+        b.lget(addrLocal); b.u8(OP.I32_WRAP_I64); b.lset(L_PHYS);
+      b.else_();
+        b.lget(addrLocal); b.i32c(maxOff); b.i32c(0); b.u8(OP.CALL); b.uleb(FN_TLB_FAST); b.ltee(L_PHYS);
+        b.i32c(0); b.u8(OP.I32_LT_S);
+        b.if_(); emitBailAt(instrOff, opRipLo, opRipHi, EXIT_SLOW_OP, slot, dExit + 2); b.end();
+      b.end();
       if (isWrite) {
-        // 64-byte cache-line SMC guard (eliminates false SMC exits on same-page data writes!)
+        // Exact 64-byte cache-line SMC guard (also covers guest page-table pages!)
         b.lget(L_PHYS); b.i32c(9); b.u8(OP.I32_SHR_U); b.memOp(OP.I32_LOAD16_U, 0, L.offCodeLines);
         b.lget(L_PHYS); b.i32c(6); b.u8(OP.I32_SHR_U); b.i32c(7); b.u8(OP.I32_AND);
         b.u8(OP.I32_SHR_U); b.i32c(3); b.u8(OP.I32_AND);
@@ -2656,9 +2651,9 @@ export class WasmRegionJit {
       params: [VAL_I32, VAL_I32],
       results: [VAL_I32],
       locals: [
-        { count: 28, type: VAL_I64 }, // locals 2..29
-        { count: 14, type: VAL_I32 }, // locals 30..43
-        { count: 2,  type: VAL_F64 }, // locals 44..45
+        { count: 29, type: VAL_I64 }, // locals 2..30
+        { count: 14, type: VAL_I32 }, // locals 31..44
+        { count: 2,  type: VAL_F64 }, // locals 45..46
       ],
       bodyBytes: b.toUint8Array(),
       exportName: 'run',
