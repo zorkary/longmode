@@ -4,8 +4,8 @@
 
 Report security issues privately to the maintainer. When private vulnerability
 reporting is available, use the [private report form](https://github.com/zorkary/longmode/security/advisories/new).
-During private review, use the maintainer's existing private review channel if
-the form is unavailable. Do not put sensitive details in public issues.
+If the form is unavailable, ask the maintainer for a private channel without
+disclosing the issue. Do not put sensitive details in public issues.
 
 Include the commit, operating system, browser or Node version, active engine
 and a minimal synthetic test where possible. Do not send guest disk images,

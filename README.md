@@ -1,5 +1,7 @@
 # longmode
 
+**Experimental · 0.3.0-rc.1** · Source only. No operating system or guest images included.
+
 Run a post-boot TempleOS V5.03 machine in a browser worker. The default engine
 is JavaScript. An optional WebAssembly backend compiles hot blocks of x86-64
 instructions inside the worker. No third-party packages are needed at runtime.
@@ -57,6 +59,11 @@ The server listens only on loopback, not on your LAN.
 - Capture the 512 MiB reference first. The smaller profile reuses the base
   disk. Rebuild the packs together if you replace the disk. Restart the
   server after changing assets.
+- The disk and RAM page packers require new output paths. Before repacking,
+  stop the server and move the previous `snapshots/disk-chunks/`,
+  `snapshots/ram-pages/` and `snapshots/templeos-v503-256m-paged.tosnap.gz`
+  aside. This also applies to incomplete outputs after an interrupted run.
+  Neither packer deletes an existing directory.
 - The final paging step is optional. A complete 256 MiB v2 pack loads a small
   working set and fetches verified RAM groups as needed. The standard v1
   snapshot is the fallback. Disk writes live in memory; reset or close loses them.

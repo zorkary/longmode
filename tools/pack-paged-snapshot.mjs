@@ -13,6 +13,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { createPackDirectory, requireUnused, writePackFile } from './pack-output.mjs';
 import { TempleMachine } from '../src/core/machine.js';
 import { parseSnapshot, encodeSnapshot, SNAPSHOT_PAGE_SIZE } from '../src/core/snapshot.js';
 import { GROUP_BYTES, createPageReader } from '../src/core/snapshot-pages.js';
@@ -72,6 +73,8 @@ async function runChunked(vm, maxInstr, maxVirtNs) {
   }
 }
 
+requireUnused(outPagesDir);
+requireUnused(outSnapPath);
 console.log(`Loading source snapshot ${inSnapPath}...`);
 const srcGz = fs.readFileSync(inSnapPath);
 const parsed = await parseSnapshot(srcGz, { verifyHash: true });
@@ -92,8 +95,7 @@ vm.typeStringDeterministic('Dir;\n', { keyVirtualMs: 12, maxInstrPerKey: 300_000
 await runChunked(vm, 60_000_000, 1_500e6);
 vm.dispose();
 
-fs.rmSync(outPagesDir, { recursive: true, force: true });
-fs.mkdirSync(outPagesDir, { recursive: true });
+createPackDirectory(outPagesDir);
 
 const zeros = Buffer.alloc(SNAPSHOT_PAGE_SIZE);
 const uniqueHotMap = new Map();
@@ -130,7 +132,7 @@ for (let base = 0; base < fullRam.byteLength; base += GROUP_BYTES) {
     const hash = sha256Hex(groupBuf);
     const file = `g${String(index).padStart(4, '0')}.bin.gz`;
     const gz = zlib.gzipSync(groupBuf, { level: 9 });
-    fs.writeFileSync(path.join(outPagesDir, file), gz);
+    writePackFile(path.join(outPagesDir, file), gz);
     totalColdGzBytes += gz.byteLength;
     coldGroups.push({ index, mask: mask >>> 0, hash });
     manifestGroups.push({ index, file, gzipBytes: gz.byteLength, sha256: hash });
@@ -143,7 +145,6 @@ const { bytes: v2Raw, header: v2Header } = await encodeSnapshot(
   new Uint32Array(hotMappings),
 );
 const v2Gz = zlib.gzipSync(v2Raw, { level: 9 });
-fs.writeFileSync(outSnapPath, v2Gz);
 
 const manifest = {
   formatVersion: 1,
@@ -157,7 +158,6 @@ const manifest = {
   totalColdGzipBytes: totalColdGzBytes,
   groups: manifestGroups,
 };
-fs.writeFileSync(path.join(outPagesDir, 'manifest.json'), JSON.stringify(manifest) + '\n');
 
 // Bit-for-bit lossless round-trip verification against original full 256 MiB RAM!
 const verifyParsed = await parseSnapshot(v2Gz, { verifyHash: true });
@@ -175,6 +175,10 @@ for (let p = 0; p < rebuilt.byteLength / SNAPSHOT_PAGE_SIZE; p++) ensure(p);
 if (Buffer.compare(Buffer.from(fullRam), Buffer.from(rebuilt)) !== 0) {
   throw new Error('Lossy paged snapshot: rebuilt RAM does not match source RAM bit-for-bit');
 }
+
+// Leave the browser on v1 until both the pages and their manifest are verified.
+writePackFile(path.join(outPagesDir, 'manifest.json'), JSON.stringify(manifest) + '\n');
+writePackFile(outSnapPath, v2Gz);
 
 console.log(
   `Packed TOSNAP v2 non-isolated paged snapshot (${ramMb} MiB):\n` +

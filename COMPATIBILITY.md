@@ -1,14 +1,14 @@
 # Compatibility
 
 Longmode targets a **single-vCPU, ring-0 TempleOS V5.03 post-boot snapshot**.
-This is an implementation guide, not a conformance report. The combined
-private candidate has no new benchmark results or platform certification.
+This is an implementation guide, not a conformance report. See the
+[release candidate benchmarks](BENCHMARKS.md) for measured results and limits.
 
 ## Runtime requirements
 
 | Path | Requirements and limits |
 | :--- | :--- |
-| Node | The package declares Node 20 or newer. The browser benchmark also needs built-in `WebSocket`. An engine minimum is not a tested-version matrix. |
+| Node | The package requires Node.js 22.4.0 or newer. Node 24 LTS is recommended. The browser benchmark uses the built-in `WebSocket`. |
 | Browser default | Strict JavaScript in a dedicated module worker. The demo uses canvas, transferable buffers, Web Crypto and gzip decompression. No Wasm required. |
 | Optional worker acceleration | Start the demo server with `LONGMODE_WASM=1` and request `?wasm=jit` or `?wasm=interp`. Browser support and policy must allow it. Check `ready.wasmMode`; a request is not confirmation. |
 | TOSNAP v1 | Self-contained sparse RAM. Use `?paged=0` for the served v1 snapshot. The disk is separate. |
@@ -37,7 +37,7 @@ for execution paths and worker integration.
 
 ## Earlier guest observations
 
-These describe prior experiments, not passes for the combined candidate:
+These describe earlier experiments, not guarantees for the current release:
 
 - Desktop, shell, editor, HolyC compilation, bridge exchanges and file
   write/read/reset were exercised. A shell refresh rate is not a game rate.

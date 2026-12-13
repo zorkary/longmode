@@ -12,22 +12,23 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { createPackDirectory, requireUnused, writePackFile } from './pack-output.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
 const diskPath = process.argv[2] || path.join(rootDir, 'disks', 'templeos-base.raw');
-const outDir = process.argv[3] || path.join(rootDir, 'snapshots', 'disk-chunks');
+const outDir = path.resolve(process.argv[3] ?? path.join(rootDir, 'snapshots', 'disk-chunks'));
 const CHUNK_SIZE = 128 * 1024; // 128 KiB = 256 sectors per chunk
 const SECTOR_SIZE = 512;
 
+requireUnused(outDir);
 const diskBuf = fs.readFileSync(diskPath);
-if (diskBuf.byteLength % CHUNK_SIZE !== 0) {
-  throw new Error(`Disk size ${diskBuf.byteLength} is not a multiple of chunk size ${CHUNK_SIZE}`);
+if (!diskBuf.byteLength || diskBuf.byteLength % CHUNK_SIZE !== 0) {
+  throw new Error(`Disk size ${diskBuf.byteLength} must be a positive multiple of ${CHUNK_SIZE}`);
 }
 
-fs.rmSync(outDir, { recursive: true, force: true });
-fs.mkdirSync(outDir, { recursive: true });
+createPackDirectory(outDir);
 
 const diskSha256 = crypto.createHash('sha256').update(diskBuf).digest('hex');
 const chunkCount = diskBuf.byteLength / CHUNK_SIZE;
@@ -54,7 +55,7 @@ for (let i = 0; i < chunkCount; i++) {
   const sha256 = crypto.createHash('sha256').update(slice).digest('hex');
   const gz = zlib.gzipSync(slice, { level: 9 });
   const file = `c${String(i).padStart(4, '0')}.bin.gz`;
-  fs.writeFileSync(path.join(outDir, file), gz);
+  writePackFile(path.join(outDir, file), gz);
   totalGzipBytes += gz.byteLength;
   chunks.push({
     index: i,
@@ -101,7 +102,7 @@ const manifest = {
 };
 
 const manifestJson = JSON.stringify(manifest);
-fs.writeFileSync(path.join(outDir, 'manifest.json'), manifestJson + '\n');
+writePackFile(path.join(outDir, 'manifest.json'), manifestJson + '\n');
 
 console.log(
   `Packed ${chunkCount} x ${CHUNK_SIZE / 1024} KiB chunks (${nonzeroChunkCount} nonzero, ${chunkCount - nonzeroChunkCount} zero-omitted)\n` +
