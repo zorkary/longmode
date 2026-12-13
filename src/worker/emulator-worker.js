@@ -27,6 +27,7 @@ let workerGen = 1;
 let loopTimer = null;
 let yieldPending = false;
 let workerSlowdown = 1; // 1 = unthrottled; >1 = benchmark duty-cycle slowdown (e.g. 4 = 4x slower Worker CPU)
+let currentWasmMode = 'jit';
 
 // Zero-delay macrotask yield channel avoids HTML5 setTimeout(0) 4ms clamping
 // while still yielding to self.onmessage between slices so pause/dispose/keys remain responsive.
@@ -208,6 +209,9 @@ function maybeSendStats(nowMs) {
     bridgeDroppedMessages,
     speakerDroppedMessages,
     ramPageStats: { groupsFetched: ramPagesFetched, bytesLoaded: ramPageBytesLoaded },
+    wasmMode: currentWasmMode,
+    wasmStats: vm?.cpu?.wasmStats ? { ...vm.cpu.wasmStats } : null,
+    jitStats: vm?.cpu?.wasmJit ? vm.cpu.wasmJit.getStats() : null,
     ...st,
   });
 
@@ -258,7 +262,7 @@ function tick() {
     while (virtualCarryNs >= 1000 && (performance.now() - sliceStart) < sliceBudgetMs) {
       const beforeVirt = vm.virtualTimeNs;
       const res = vm.run({
-        maxInstructions: workerSlowdown > 1 ? 30_000 : 150_000,
+        maxInstructions: workerSlowdown > 1 ? 40_000 : (currentWasmMode === 'jit' ? 400_000 : 150_000),
         maxVirtualNs: virtualCarryNs,
         stopOnUnwakeableHlt: false,
       });
@@ -365,6 +369,8 @@ self.onmessage = async (event) => {
         ramPageBytesLoaded = 0;
         const reqSlowdown = Number(msg.workerSlowdown);
         workerSlowdown = Number.isFinite(reqSlowdown) && reqSlowdown >= 1 && reqSlowdown <= 16 ? reqSlowdown : 1;
+        const reqWasm = msg.wasmMode;
+        currentWasmMode = (reqWasm === 'off' || reqWasm === 'interp' || reqWasm === 'jit') ? reqWasm : 'jit';
         if (framePool.length === 0) {
           framePool = [new ArrayBuffer(FRAME_BYTES), new ArrayBuffer(FRAME_BYTES)];
         }
@@ -384,6 +390,7 @@ self.onmessage = async (event) => {
         }
         localVm = new TempleMachine({
           deterministic: Boolean(msg.deterministic),
+          wasmMode: currentWasmMode,
           readSnapshotPage: pageReader,
           onBridgeMessage: (text) => {
             if (disposed || vm !== localVm) return;

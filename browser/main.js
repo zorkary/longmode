@@ -253,9 +253,12 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
   const ramParam = params.get('ram') || '256';
   const ramProfile = (ramParam === '128' || ramParam === '512') ? ramParam : '256';
   const pagedParam = params.get('paged');
+  const wasmParam = params.get('wasm') || 'jit';
+  const wasmMode = (wasmParam === 'off' || wasmParam === 'interp' || wasmParam === 'jit') ? wasmParam : 'jit';
   const diskMode = localDiskBuffer ? 'local' : (params.get('disk') === 'full' ? 'full' : 'chunked');
   metrics.ramProfile = ramProfile;
   metrics.diskMode = diskMode;
+  metrics.wasmMode = wasmMode;
 
   let usePaged = false;
   if (!localSnapshotBuffer && ramProfile === '256' && pagedParam !== '0') {
@@ -347,7 +350,7 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
       metrics.workerInitMs = performance.now() - tInit0;
       const ramLabel = metrics.ramSize ? `${Math.round(metrics.ramSize / (1024 * 1024))} MiB` : `${ramProfile} MiB`;
       const modeLabel = usePaged ? 'paged non-isolated' : 'v1';
-      setStatus(`Running ${msg.header.guest.os} ${msg.header.guest.version} (${ramLabel} ${modeLabel}, ${diskMode} disk)`);
+      setStatus(`Running ${msg.header.guest.os} ${msg.header.guest.version} (${ramLabel} ${modeLabel}, wasm=${wasmMode}, ${diskMode} disk)`);
       setInteractiveControlsEnabled(true);
       btnToggle.textContent = 'Pause';
       btnDispose.disabled = false;
@@ -501,13 +504,14 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
         pageBaseUrl,
         deterministic: false,
         workerSlowdown,
+        wasmMode,
       },
       [snapBuf],
     );
   } else {
     const transfers = diskBuf ? [snapBuf, diskBuf] : [snapBuf];
     worker.postMessage(
-      { type: 'init', snapshot: snapBuf, disk: diskBuf, pageBaseUrl, deterministic: false, workerSlowdown },
+      { type: 'init', snapshot: snapBuf, disk: diskBuf, pageBaseUrl, deterministic: false, workerSlowdown, wasmMode },
       transfers,
     );
   }

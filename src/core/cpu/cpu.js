@@ -51,10 +51,14 @@ import {
   OP_CMP64_RR_JCC, OP_CMP64_RI_JCC, OP_TEST64_RR_JCC,
   OP_RDTSC, OP_ALU32_MI, OP_ALU8_RI, OP_ALU8_MI, OP_PUSH_IMM,
   OP_LODSB, OP_STOSB, OP_STOSD, OP_LODSD,
+  OP_POP_M64, OP_CALL_M64, OP_SHIFT64_RCL, OP_CLD, OP_STD,
   BLOCK_TABLE_MASK,
   EA_BASE_DISP, EA_BASE_IDX_DISP, EA_IDX_DISP, EA_DISP_ONLY, EA_RIP_REL,
   SEG_FS, SEG_GS,
 } from './decode-cache.js';
+import { WasmStateBridge, EXIT_BUDGET, EXIT_RIP, EXIT_SLOW_OP, EXIT_INDIRECT } from '../../wasm/wasm-state.js';
+import { createWasmInterpreter } from '../../wasm/wasm-interp.js';
+import { WasmRegionJit } from '../../wasm/wasm-jit.js';
 
 // Lazy RFLAGS op tags (0 = materialized directly in this.rflags)
 const LF_NONE    = 0;
@@ -102,11 +106,23 @@ export class CpuDiagnosticError extends Error {
 }
 
 export class Cpu {
-  constructor({ memory, ioBus, pic, lapic = null }) {
+  constructor({ memory, ioBus, pic, lapic = null, wasmMode = 'off' }) {
     this.mem = memory;
     this.io = ioBus;
     this.pic = pic;
     this.lapic = lapic;
+    this.wasmMode = wasmMode;
+    this.wasmBridge = memory?.wasmMemory ? new WasmStateBridge(memory) : null;
+    this.wasmInterp = null;
+    this.wasmJit = null;
+    this.wasmStats = {
+      interpCalls: 0,
+      interpInstr: 0,
+      jitCalls: 0,
+      jitInstr: 0,
+      slowExits: 0,
+      missExits: 0,
+    };
 
     // 16 x 64-bit GPRs (allocation-free paired 32-bit halves)
     this.gprLo = new Int32Array(16);
@@ -154,8 +170,8 @@ export class Cpu {
     this.patMsr = 0x0007040600070406n;
     this.mxcsr = 0x1f80;
 
-    // x87 FPU
-    this.x87 = new X87Fpu();
+    // x87 FPU (shares Float64Array regs with WebAssembly.Memory when present)
+    this.x87 = new X87Fpu(memory?.wasmMemory?.buffer || null, memory?.wasmLayout?.offX87Regs || 0);
 
     // Virtual time & counters (1 GHz nominal TSC matching QEMU TCG virtual clock)
     this.virtualTimeNs = 0;
@@ -182,10 +198,19 @@ export class Cpu {
     this._eaTmp2 = new Int32Array(2);
     this._m = { modrm: 0, mod: 0, reg: 0, rm: 0, isMem: false };
 
-    // Bounded data-only decoded basic-block cache (zero generated code)
-    this.decodeCache = new DecodeCache();
-    this.mem.onCodePageWrite = () => this.decodeCache.bumpChainGen();
-    this.mem.onMapChange = () => this.decodeCache.bumpChainGen();
+    // Bounded data-only decoded basic-block cache (shared with WebAssembly.Memory)
+    this.decodeCache = new DecodeCache(this.mem);
+    if (this.wasmMode === 'jit' && this.wasmBridge) {
+      this.wasmJit = new WasmRegionJit(this.mem, this.decodeCache);
+    }
+    this.mem.onCodePageWrite = (physPage) => {
+      this.decodeCache.bumpChainGen();
+      if (this.wasmJit) this.wasmJit.invalidateCodePage(physPage);
+    };
+    this.mem.onMapChange = () => {
+      this.decodeCache.bumpChainGen();
+      if (this.wasmJit) this.wasmJit.invalidateMap();
+    };
     this._burstFaultRipLo = 0;
     this._burstFaultRipHi = 0;
     this._burstExecuted = 0;
@@ -287,6 +312,7 @@ export class Cpu {
     this._icVirtLo = -1;
     this._lfOp = LF_NONE;
     this.decodeCache.flush();
+    if (this.wasmJit) this.wasmJit.flushAll();
 
     this.mxcsr = s.x87?.mxcsr ?? 0x1f80;
     this.x87.loadState(s.x87);
@@ -1300,6 +1326,16 @@ export class Cpu {
     }
     this._burstExecuted = 0;
     try {
+      if (this.wasmMode === 'interp' && this.wasmBridge) {
+        return this._runBurstWasmInterp(maxSteps, vTimeStartNs, nsPerInstr);
+      }
+      if (this.wasmMode === 'jit' && this.wasmBridge) {
+        if (!this.wasmJit) {
+          this.wasmJit = new WasmRegionJit(this.mem, this.decodeCache);
+          this.decodeCache.onFlush = () => this.wasmJit.flushAll();
+        }
+        return this._runBurstWasmJit(maxSteps, vTimeStartNs, nsPerInstr);
+      }
       return this._runBurstFast(maxSteps, vTimeStartNs, nsPerInstr);
     } catch (err) {
       const done = this._burstExecuted;
@@ -1445,8 +1481,9 @@ export class Cpu {
         this._lfResLo = mem.read8(this._ea[0], this._ea[1]) & (immLo & 0xff);
         return 0;
       }
+      case OP_SHIFT64_RCL:
       case OP_SHIFT64_RI: {
-        const cnt = immLo;
+        const cnt = kind === OP_SHIFT64_RCL ? (gprLo[1] & 63) : immLo;
         if (cnt === 0) return 0;
         if (this._lfOp !== LF_NONE) this._materializeFlags();
         const dst = packed & 15;
@@ -1762,6 +1799,37 @@ export class Cpu {
         gprLo[6] = nLo;
         return 0;
       }
+      case OP_POP_M64: {
+        this._calcEaCached(packed, disp, nextRipLo, curRipHi);
+        const eaLo = this._ea[0], eaHi = this._ea[1];
+        const spLo = gprLo[4], spHi = gprHi[4];
+        mem.read64(spLo, spHi, this._tmp64);
+        mem.write64(eaLo, eaHi, this._tmp64[0], this._tmp64[1]);
+        const nLo = (spLo + 8) | 0;
+        gprLo[4] = nLo;
+        gprHi[4] = (spHi + ((nLo >>> 0) < (spLo >>> 0) ? 1 : 0)) | 0;
+        return mem.smcHit;
+      }
+      case OP_CALL_M64: {
+        this._calcEaCached(packed, disp, nextRipLo, curRipHi);
+        mem.read64(this._ea[0], this._ea[1], this._tmp64);
+        const tLo = this._tmp64[0], tHi = this._tmp64[1];
+        const spLo = gprLo[4], spHi = gprHi[4];
+        const nSpLo = (spLo - 8) | 0;
+        const nSpHi = (spHi - ((spLo >>> 0) < 8 ? 1 : 0)) | 0;
+        const retHi = (nextRipLo >>> 0) < (this._burstFaultRipLo >>> 0) ? ((curRipHi + 1) | 0) : curRipHi;
+        mem.write64(nSpLo, nSpHi, nextRipLo, retHi);
+        gprLo[4] = nSpLo; gprHi[4] = nSpHi;
+        this.ripLo = tLo; this.ripHi = tHi;
+        if (mem.smcHit) mem.smcHit = 0;
+        return 2; // already updated RIP
+      }
+      case OP_CLD:
+        this.rflags &= ~FLAG_DF;
+        return 0;
+      case OP_STD:
+        this.rflags |= FLAG_DF;
+        return 0;
       default:
         return 0;
     }
@@ -2203,6 +2271,278 @@ export class Cpu {
     }
     this.rflags = (this.rflags & ~FLAG_CF) | cf;
     return cf;
+  }
+
+  /**
+   * Prototype 1: Batched WebAssembly decoded-block interpreter driver.
+   * Executes bursts inside Wasm and handles misses/slow ops/interrupts cleanly in JS.
+   */
+  _runBurstWasmInterp(maxSteps, vTimeStartNs, nsPerInstr) {
+    if (!this.wasmInterp) {
+      this.wasmInterp = createWasmInterpreter(this.mem);
+    }
+    const bridge = this.wasmBridge;
+    const interp = this.wasmInterp;
+    const cache = this.decodeCache;
+    const mem = this.mem;
+    const pic = this.pic;
+    let executed = 0;
+
+    while (executed < maxSteps) {
+      if (this.halted) {
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        if (!this.checkPendingInterrupt()) break;
+      } else if (this.interruptShadow || (this.rflags & FLAG_TF)) {
+        this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+        mem.virtualTimeNs = this.virtualTimeNs;
+        if (this.step()) { executed++; this.instructionsExecuted--; }
+        this._burstExecuted = executed;
+        if (this.rflags & FLAG_TF) break;
+        continue;
+      } else if ((this.rflags & FLAG_IF) && pic.irqPending) {
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        this.checkPendingInterrupt();
+      }
+
+      let slot = cache.lookup(this.ripLo, this.ripHi, mem);
+      if (slot < 0) {
+        slot = cache.decodeBlock(this.ripLo, this.ripHi, mem);
+        if (slot < 0) {
+          this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+          mem.virtualTimeNs = this.virtualTimeNs;
+          if (this.step()) { executed++; this.instructionsExecuted--; }
+          this._burstExecuted = executed;
+          continue;
+        }
+      }
+
+      const rem = maxSteps - executed;
+      bridge.pushFromCpu(this, vTimeStartNs + executed * nsPerInstr, nsPerInstr);
+      this.wasmStats.interpCalls++;
+      interp.run(slot, rem);
+      const res = bridge.pullToCpu(this);
+      executed += res.executed;
+      this.wasmStats.interpInstr += res.executed;
+      this._burstExecuted = executed;
+
+      if (res.exitReason === EXIT_BUDGET || executed >= maxSteps) {
+        break;
+      }
+      if (res.exitReason === EXIT_RIP) {
+        this.wasmStats.missExits++;
+        continue;
+      }
+      if (res.exitReason === EXIT_SLOW_OP) {
+        this.wasmStats.slowExits++;
+        // Execute the single unexecuted slow/faulting/MMIO/SMC/x87 instruction in JS!
+        this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+        mem.virtualTimeNs = this.virtualTimeNs;
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        this._burstFaultRipLo = this.ripLo;
+        this._burstFaultRipHi = this.ripHi;
+        this._curRipLo = this.ripLo;
+        this._curRipHi = this.ripHi;
+        this._fLo = this.ripLo;
+        this._fHi = this.ripHi;
+        this.traceLo[this.traceIdx] = this.ripLo;
+        this.traceHi[this.traceIdx] = this.ripHi;
+        this.traceIdx = (this.traceIdx + 1) & (TRACE_SIZE - 1);
+        this._execOne();
+        executed++;
+        this._burstExecuted = executed;
+        if (this.mem.smcHit) this.mem.smcHit = 0;
+        if (this.halted || this.interruptShadow || (this.rflags & FLAG_TF)) continue;
+      }
+    }
+
+    this.instructionsExecuted += executed;
+    this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+    mem.virtualTimeNs = this.virtualTimeNs;
+    return executed;
+  }
+
+  /**
+   * Prototype 2: Runtime x86-64 hot-region Wasm compiler driver.
+   * Executes hot CFG regions in compiled Wasm (registers in i64 locals, inline x87),
+   * using the batched Wasm interpreter for cold blocks and budget tails, and JS for
+   * rare/MMIO/SMC/faulting instructions.
+   */
+  _runBurstWasmJit(maxSteps, vTimeStartNs, nsPerInstr) {
+    if (!this.wasmInterp) {
+      this.wasmInterp = createWasmInterpreter(this.mem);
+    }
+    const bridge = this.wasmBridge;
+    const interp = this.wasmInterp;
+    const jit = this.wasmJit;
+    const cache = this.decodeCache;
+    const mem = this.mem;
+    const pic = this.pic;
+    let executed = 0;
+
+    while (executed < maxSteps) {
+      if (this.halted) {
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        if (!this.checkPendingInterrupt()) break;
+      } else if (this.interruptShadow || (this.rflags & FLAG_TF)) {
+        this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+        mem.virtualTimeNs = this.virtualTimeNs;
+        if (this.step()) { executed++; this.instructionsExecuted--; }
+        this._burstExecuted = executed;
+        if (this.rflags & FLAG_TF) break;
+        continue;
+      } else if ((this.rflags & FLAG_IF) && pic.irqPending) {
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        this.checkPendingInterrupt();
+      }
+
+      const rem = maxSteps - executed;
+      let res;
+      // Fast path: check decoupled 32K Wasm JIT table directly by RIP (zero DecodeCache lookup!)
+      let jSlot = rem >= 4 ? jit.lookupByRip(this.ripLo, this.ripHi) : -1;
+      if (jSlot >= 0) {
+        bridge.pushFromCpu(this, vTimeStartNs + executed * nsPerInstr, nsPerInstr);
+        this.wasmStats.jitCalls++;
+        jit.runChain(jSlot, rem);
+        res = bridge.pullToCpu(this);
+        executed += res.executed;
+        this.wasmStats.jitInstr += res.executed;
+        this._burstExecuted = executed;
+
+        if (res.exitReason === EXIT_INDIRECT) {
+          jit.recordIndirectTarget(res.exitSlot, this.ripLo, this.ripHi);
+          continue;
+        }
+        if (res.exitReason === EXIT_BUDGET) {
+          if (executed >= maxSteps) break;
+          // Budget tail (< blockInstrs left): finish exact tail in Wasm interpreter!
+          const tailRem = maxSteps - executed;
+          let tailSlot = cache.lookup(this.ripLo, this.ripHi, mem);
+          if (tailSlot < 0) tailSlot = cache.decodeBlock(this.ripLo, this.ripHi, mem);
+          if (tailSlot >= 0) {
+            bridge.pushFromCpu(this, vTimeStartNs + executed * nsPerInstr, nsPerInstr);
+            this.wasmStats.interpCalls++;
+            interp.run(tailSlot, tailRem);
+            res = bridge.pullToCpu(this);
+            executed += res.executed;
+            this.wasmStats.interpInstr += res.executed;
+            this._burstExecuted = executed;
+            if (res.exitReason === EXIT_BUDGET || executed >= maxSteps) break;
+            if (res.exitReason === EXIT_RIP) continue;
+          } else {
+            continue;
+          }
+        } else if (res.exitReason === EXIT_RIP) {
+          this.wasmStats.missExits++;
+          continue;
+        }
+      } else {
+        // Cold / uncompiled RIP: look up or decode in DecodeCache, then compile or run interp slice
+        let slot = cache.lookup(this.ripLo, this.ripHi, mem);
+        if (slot < 0) {
+          slot = cache.decodeBlock(this.ripLo, this.ripHi, mem);
+          if (slot < 0) {
+            this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+            mem.virtualTimeNs = this.virtualTimeNs;
+            if (this.step()) { executed++; this.instructionsExecuted--; }
+            this._burstExecuted = executed;
+            continue;
+          }
+        }
+        if (rem >= 4) {
+          const compiledJSlot = jit.maybeCompile(slot);
+          if (compiledJSlot >= 0) {
+            bridge.pushFromCpu(this, vTimeStartNs + executed * nsPerInstr, nsPerInstr);
+            this.wasmStats.jitCalls++;
+            jit.runChain(compiledJSlot, rem);
+            res = bridge.pullToCpu(this);
+            executed += res.executed;
+            this.wasmStats.jitInstr += res.executed;
+            this._burstExecuted = executed;
+            if (res.exitReason === EXIT_INDIRECT) {
+              jit.recordIndirectTarget(res.exitSlot, this.ripLo, this.ripHi);
+              continue;
+            }
+            if (res.exitReason === EXIT_BUDGET) {
+              if (executed >= maxSteps) break;
+              const tailRem = maxSteps - executed;
+              let tailSlot = cache.lookup(this.ripLo, this.ripHi, mem);
+              if (tailSlot < 0) tailSlot = cache.decodeBlock(this.ripLo, this.ripHi, mem);
+              if (tailSlot >= 0) {
+                bridge.pushFromCpu(this, vTimeStartNs + executed * nsPerInstr, nsPerInstr);
+                this.wasmStats.interpCalls++;
+                interp.run(tailSlot, tailRem);
+                res = bridge.pullToCpu(this);
+                executed += res.executed;
+                this.wasmStats.interpInstr += res.executed;
+                this._burstExecuted = executed;
+                if (res.exitReason === EXIT_BUDGET || executed >= maxSteps) break;
+                if (res.exitReason === EXIT_RIP) continue;
+              } else {
+                continue;
+              }
+            } else if (res.exitReason === EXIT_RIP) {
+              this.wasmStats.missExits++;
+              continue;
+            }
+          }
+        }
+        if (!res) {
+          // Re-validate slot in case compileRegion flushed DecodeCache mid-trace
+          if (!cache.bValid[slot] || cache.bRipLo[slot] !== this.ripLo || cache.bRipHi[slot] !== this.ripHi) {
+            continue;
+          }
+          const slice = Math.min(rem, 128);
+          bridge.pushFromCpu(this, vTimeStartNs + executed * nsPerInstr, nsPerInstr);
+          this.wasmStats.interpCalls++;
+          interp.run(slot, slice);
+          res = bridge.pullToCpu(this);
+          executed += res.executed;
+          this.wasmStats.interpInstr += res.executed;
+          this._burstExecuted = executed;
+          if (res.executed >= 48) {
+            const w = res.executed >>> 4;
+            cache.bHotCount[slot] += w;
+            if (res.exitSlot >= 0 && res.exitSlot !== slot && cache.bRegion[res.exitSlot] === -1) {
+              cache.bHotCount[res.exitSlot] += w;
+            }
+          }
+          if (res.exitReason === EXIT_BUDGET) {
+            if (executed >= maxSteps || slice === rem) break;
+            continue;
+          }
+          if (res.exitReason === EXIT_RIP) {
+            this.wasmStats.missExits++;
+            continue;
+          }
+        }
+      }
+
+      if (res.exitReason === EXIT_SLOW_OP) {
+        this.wasmStats.slowExits++;
+        this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+        mem.virtualTimeNs = this.virtualTimeNs;
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        this._burstFaultRipLo = this.ripLo;
+        this._burstFaultRipHi = this.ripHi;
+        this._curRipLo = this.ripLo;
+        this._curRipHi = this.ripHi;
+        this._fLo = this.ripLo;
+        this._fHi = this.ripHi;
+        this.traceLo[this.traceIdx] = this.ripLo;
+        this.traceHi[this.traceIdx] = this.ripHi;
+        this.traceIdx = (this.traceIdx + 1) & (TRACE_SIZE - 1);
+        this._execOne();
+        executed++;
+        this._burstExecuted = executed;
+        if (this.mem.smcHit) this.mem.smcHit = 0;
+        if (this.halted || this.interruptShadow || (this.rflags & FLAG_TF)) continue;
+      }
+    }
+
+    this.instructionsExecuted += executed;
+    this.virtualTimeNs = vTimeStartNs + executed * nsPerInstr;
+    mem.virtualTimeNs = this.virtualTimeNs;
+    return executed;
   }
 
   /**

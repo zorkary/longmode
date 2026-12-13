@@ -8,12 +8,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const port = Number(process.env.PORT || process.argv[2] || 4186);
 
-// Strict Content Security Policy: same-origin external scripts & workers only.
-// No unsafe-eval, no wasm-unsafe-eval, no unsafe-inline, no external origins.
-// Intentionally requires NO COOP/COEP headers so embedding hosts do not need cross-origin isolation.
+// Isolated Wasm experiment CSP: same-origin external scripts & workers only,
+// with the minimal 'wasm-unsafe-eval' exception required by WebAssembly.Module.
+// Still zero unsafe-eval, zero unsafe-inline, zero external origins, zero COOP/COEP changes.
 const STRICT_CSP =
   "default-src 'self'; " +
-  "script-src 'self'; " +
+  "script-src 'self' 'wasm-unsafe-eval'; " +
   "worker-src 'self'; " +
   "style-src 'self'; " +
   "img-src 'self' data:; " +
@@ -65,6 +65,12 @@ const PINNED_ASSETS = new Set([
   '/src/core/devices/ps2.js',
   '/src/core/devices/rtc.js',
   '/src/core/devices/vga.js',
+  '/src/wasm/layout.js',
+  '/src/wasm/wasm-asm.js',
+  '/src/wasm/wasm-flags.js',
+  '/src/wasm/wasm-state.js',
+  '/src/wasm/wasm-interp.js',
+  '/src/wasm/wasm-jit.js',
   '/src/worker/emulator-worker.js',
   '/snapshots/manifest.json',
   '/snapshots/manifest-128m.json',

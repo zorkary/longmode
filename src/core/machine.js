@@ -40,12 +40,14 @@ export class TempleMachine {
     onSpeakerChange = null,
     onSystemReset = null,
     readSnapshotPage = null,
+    wasmMode = 'off',
   } = {}) {
     this.deterministic = deterministic;
     this.onBridgeMessage = onBridgeMessage;
     this.onSpeakerChange = onSpeakerChange;
     this.onSystemReset = onSystemReset;
     this.readSnapshotPage = readSnapshotPage;
+    this.wasmMode = wasmMode;
 
     // Devices
     this.vga = new VgaDevice();
@@ -196,6 +198,7 @@ export class TempleMachine {
       ? createPageReader(header.coldGroups, this.mem.ram, this.readSnapshotPage)
       : null;
     this.mem.codePages.fill(0);
+    this.mem.codeLines.fill(0);
     this.mem.flushTlb();
 
     if (!this.cpu || isFreshMem) {
@@ -204,9 +207,11 @@ export class TempleMachine {
         ioBus: this.io,
         pic: this.pic,
         lapic: this.lapic,
+        wasmMode: this.wasmMode,
       });
     } else {
       this.cpu.decodeCache.flush();
+      if (this.cpu.wasmJit) this.cpu.wasmJit.flushAll();
     }
 
     this.virtualTimeNs = 0;
@@ -472,6 +477,12 @@ export class TempleMachine {
     this.onBridgeMessage = null;
     this.onSpeakerChange = null;
     this.onSystemReset = null;
+    if (this.cpu) {
+      if (this.cpu.wasmJit) this.cpu.wasmJit.flushAll();
+      this.cpu.wasmJit = null;
+      this.cpu.wasmInterp = null;
+      this.cpu.wasmBridge = null;
+    }
     this.mem = null;
     this.cpu = null;
     this.disk = null;

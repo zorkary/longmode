@@ -17,6 +17,7 @@
 
 import { LAPIC_BASE, IOAPIC_BASE } from './devices/apic.js';
 import { HPET_BASE } from './devices/hpet.js';
+import { computeWasmLayout } from '../wasm/layout.js';
 
 export const DEFAULT_RAM_SIZE = 512 * 1024 * 1024; // 512 MiB
 export const PAGE_SIZE = 4096;
@@ -44,10 +45,16 @@ export class Memory {
   constructor({ ramSize = DEFAULT_RAM_SIZE, vga = null, lapic = null, ioapic = null, hpet = null } = {}) {
     this.ramSize = ramSize;
     this.ensurePage = null;
-    this.ramBuffer = new ArrayBuffer(ramSize);
-    this.ram = new Uint8Array(this.ramBuffer);
-    this.ram32 = IS_LITTLE_ENDIAN ? new Int32Array(this.ramBuffer) : null;
-    this.view = new DataView(this.ramBuffer);
+    this.wasmLayout = computeWasmLayout(ramSize);
+    this.wasmMemory = new WebAssembly.Memory({
+      initial: this.wasmLayout.totalPages,
+      maximum: this.wasmLayout.totalPages,
+    });
+    const buf = this.wasmMemory.buffer;
+    this.ramBuffer = buf;
+    this.ram = new Uint8Array(buf, 0, ramSize);
+    this.ram32 = IS_LITTLE_ENDIAN && (ramSize & 3) === 0 ? new Int32Array(buf, 0, ramSize >>> 2) : null;
+    this.view = new DataView(buf, 0, ramSize);
     this.vga = vga;
     this.lapic = lapic;
     this.ioapic = ioapic;
@@ -58,18 +65,24 @@ export class Memory {
     this.cr3 = 0;
     this.pagingEnabled = true;
 
-    // Direct-mapped software TLB
+    // Direct-mapped software TLB (JS arrays + interleaved 16-byte fast-RAM TLB in WebAssembly.Memory)
     this.tlbTagLo = new Int32Array(TLB_SIZE);
     this.tlbTagHi = new Int32Array(TLB_SIZE);
     this.tlbPhysLo = new Uint32Array(TLB_SIZE);
     this.tlbPhysHi = new Uint32Array(TLB_SIZE);
     this.tlbFlags = new Uint8Array(TLB_SIZE);
+    this.tlbFastI32 = new Int32Array(buf, this.wasmLayout.offTlbFast, TLB_SIZE * 4);
     this.tlbTagLo.fill(-1);
+    for (let i = 0; i < TLB_SIZE; i++) {
+      this.tlbFastI32[i << 2] = 1; // bit 0 set -> cannot match any 4 KiB-aligned vAddr & ~4095
+      this.tlbFastI32[(i << 2) | 1] = 0;
+    }
 
-    // Per-4KiB physical page SMC tracking (handles in-place, virtual alias, and cross-page SMC)
-    const numPages = ramSize >>> 12;
-    this.codePages = new Uint8Array(numPages);
-    this.pageEpoch = new Uint32Array(numPages);
+    // Per-4KiB physical page & 64-byte cache-line SMC tracking (shared with WebAssembly.Memory)
+    const numPages = this.wasmLayout.numPages;
+    this.codePages = new Uint8Array(buf, this.wasmLayout.offCodePages, numPages);
+    this.pageEpoch = new Uint32Array(buf, this.wasmLayout.offPageEpoch, numPages);
+    this.codeLines = new Uint8Array(buf, this.wasmLayout.offCodeLines, numPages * 8 + 4);
     this.pageEpoch.fill(1);
     this.mapEpoch = 1;
     this.smcHit = 0;
@@ -84,6 +97,7 @@ export class Memory {
   clearRam() {
     this.ram.fill(0);
     this.codePages.fill(0);
+    this.codeLines.fill(0);
     this.pageEpoch.fill(1);
     this.smcHit = 0;
     this.flushTlb();
@@ -91,6 +105,11 @@ export class Memory {
 
   flushTlb() {
     this.tlbTagLo.fill(-1);
+    const tf = this.tlbFastI32;
+    for (let i = 0; i < TLB_SIZE; i++) {
+      tf[i << 2] = 1;
+      tf[(i << 2) | 1] = 0;
+    }
     this.mapEpoch = ((this.mapEpoch + 1) >>> 0) || 1;
     if (this.onMapChange) this.onMapChange();
   }
@@ -100,6 +119,8 @@ export class Memory {
     const idx = ((Math.imul(vHi, 31) ^ vPageLo) & TLB_MASK);
     if (this.tlbTagLo[idx] === vPageLo && this.tlbTagHi[idx] === vHi) {
       this.tlbTagLo[idx] = -1;
+      this.tlbFastI32[idx << 2] = 1;
+      this.tlbFastI32[(idx << 2) | 1] = 0;
     }
     this.mapEpoch = ((this.mapEpoch + 1) >>> 0) || 1;
     if (this.onMapChange) this.onMapChange();
@@ -109,13 +130,41 @@ export class Memory {
     const page = physAddr >>> 12;
     if (page < this.codePages.length) {
       this.codePages[page] = 1;
+      const base = page << 3;
+      const cl = this.codeLines;
+      cl[base] = 0xff; cl[base + 1] = 0xff; cl[base + 2] = 0xff; cl[base + 3] = 0xff;
+      cl[base + 4] = 0xff; cl[base + 5] = 0xff; cl[base + 6] = 0xff; cl[base + 7] = 0xff;
     }
   }
 
-  _notifyWrite(physAddr) {
+  markCodeRange(physStart, len) {
+    if (len <= 0) return;
+    const startP = physStart >>> 0;
+    const page = startP >>> 12;
+    if (page >= this.codePages.length) return;
+    this.codePages[page] = 1;
+    const endP = Math.min((page << 12) + 4095, (startP + len - 1) >>> 0);
+    const l0 = startP >>> 6;
+    const l1 = endP >>> 6;
+    const cl = this.codeLines;
+    for (let l = l0; l <= l1; l++) {
+      cl[l >>> 3] |= (1 << (l & 7));
+    }
+  }
+
+  _notifyWrite(physAddr, size = 1) {
     const page = physAddr >>> 12;
     if (page < this.codePages.length && this.codePages[page] !== 0) {
+      const l0 = physAddr >>> 6;
+      const l1 = (physAddr + size - 1) >>> 6;
+      const cl = this.codeLines;
+      if ((cl[l0 >>> 3] & (1 << (l0 & 7))) === 0 && (l1 === l0 || (cl[l1 >>> 3] & (1 << (l1 & 7))) === 0)) {
+        return;
+      }
       this.codePages[page] = 0;
+      const base = page << 3;
+      cl[base] = 0; cl[base + 1] = 0; cl[base + 2] = 0; cl[base + 3] = 0;
+      cl[base + 4] = 0; cl[base + 5] = 0; cl[base + 6] = 0; cl[base + 7] = 0;
       this.pageEpoch[page] = ((this.pageEpoch[page] + 1) >>> 0) || 1;
       this.smcHit = 1;
       this.codeInvalidations++;
@@ -155,10 +204,20 @@ export class Memory {
       const fastRam = (vHi === 0 && (vLo >>> 0) < this.ramSize && !((vLo >>> 0) >= 0xa0000 && (vLo >>> 0) < 0xc0000));
       this.tlbTagLo[idx] = vPageLo;
       this.tlbTagHi[idx] = vHi;
-      this.tlbPhysLo[idx] = (vLo & ~0xfff) >>> 0;
+      const pLo = (vLo & ~0xfff) >>> 0;
+      this.tlbPhysLo[idx] = pLo;
       this.tlbPhysHi[idx] = vHi >>> 0;
       const fl = TLB_PRESENT | TLB_WRITABLE | (fastRam ? TLB_FAST_RAM : 0);
       this.tlbFlags[idx] = fl;
+      const s = idx << 2;
+      if (fastRam) {
+        this.tlbFastI32[s] = pLo | 0;
+        this.tlbFastI32[s + 1] = vHi | 0;
+        this.tlbFastI32[s + 2] = pLo | 0;
+      } else {
+        this.tlbFastI32[s] = 1;
+        this.tlbFastI32[s + 1] = 0;
+      }
       return fl;
     }
 
@@ -233,6 +292,15 @@ export class Memory {
     this.tlbPhysLo[idx] = physPageLo;
     this.tlbPhysHi[idx] = physPageHi;
     this.tlbFlags[idx] = fl;
+    const s = idx << 2;
+    if (fastRam) {
+      this.tlbFastI32[s] = (vLo & ~0xfff) | 0;
+      this.tlbFastI32[s + 1] = vHi | 0;
+      this.tlbFastI32[s + 2] = physPageLo | 0;
+    } else {
+      this.tlbFastI32[s] = 1;
+      this.tlbFastI32[s + 1] = 0;
+    }
     return fl;
   }
 
@@ -496,7 +564,7 @@ export class Memory {
       if (fl & TLB_FAST_RAM) {
         this.ram[physLo] = val & 0xff;
         this.ram[physLo + 1] = (val >>> 8) & 0xff;
-        if (this.codePages[physLo >>> 12]) this._notifyWrite(physLo);
+        if (this.codePages[physLo >>> 12]) this._notifyWrite(physLo, 2);
         return;
       }
       const pHi = this.tlbPhysHi[idx];
@@ -525,7 +593,7 @@ export class Memory {
       if (fl & TLB_FAST_RAM) {
         if ((physLo & 3) === 0 && this.ram32) this.ram32[physLo >>> 2] = val | 0;
         else this.view.setUint32(physLo, val >>> 0, true);
-        if (this.codePages[physLo >>> 12]) this._notifyWrite(physLo);
+        if (this.codePages[physLo >>> 12]) this._notifyWrite(physLo, 4);
         return;
       }
       this.physWrite32(physLo, this.tlbPhysHi[idx], val >>> 0);
@@ -561,7 +629,7 @@ export class Memory {
           this.view.setInt32(physLo, valLo | 0, true);
           this.view.setInt32(physLo + 4, valHi | 0, true);
         }
-        if (this.codePages[physLo >>> 12]) this._notifyWrite(physLo);
+        if (this.codePages[physLo >>> 12]) this._notifyWrite(physLo, 8);
         return;
       }
       const pHi = this.tlbPhysHi[idx];

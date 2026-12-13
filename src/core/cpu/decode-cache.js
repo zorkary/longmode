@@ -102,6 +102,11 @@ export const OP_LODSB          = 84; // AC (non-REP)
 export const OP_STOSB          = 85; // AA (non-REP)
 export const OP_STOSD          = 86; // AB (non-REP, 32-bit)
 export const OP_LODSD          = 87; // AD (non-REP, 32-bit)
+export const OP_POP_M64        = 88; // 8F /0 [ea] (64-bit, non-RSP base/idx)
+export const OP_CALL_M64       = 89; // FF /2 [ea] (indirect 64-bit call, breaks block)
+export const OP_SHIFT64_RCL    = 90; // 48..4F D3 /0,1,4,5,7 r64, CL
+export const OP_CLD            = 91; // FC
+export const OP_STD            = 92; // FD
 
 // Effective-address modes stored in eaMode (3 bits)
 export const EA_NONE           = 0;
@@ -124,41 +129,51 @@ export const BLOCK_TABLE_MASK  = BLOCK_TABLE_SIZE - 1;
 export const MAX_BLOCK_OPS     = 48;
 
 export class DecodeCache {
-  constructor() {
-    this.ops = new Int32Array(MAX_POOL_OPS * OP_STRIDE);
+  constructor(mem = null) {
+    const buf = mem?.wasmMemory?.buffer || null;
+    const L = mem?.wasmLayout || null;
+    this.ops = buf ? new Int32Array(buf, L.offOpsPool, MAX_POOL_OPS * OP_STRIDE) : new Int32Array(MAX_POOL_OPS * OP_STRIDE);
     this.poolTop = 0;
 
-    // Parallel typed arrays for 8,192 direct-mapped block headers (zero GC!)
-    this.bValid    = new Uint8Array(BLOCK_TABLE_SIZE);
+    // Parallel typed arrays for 16,384 direct-mapped block headers (shared with WebAssembly.Memory when provided)
+    this.bValid    = buf ? new Uint8Array(buf, L.offBValid, BLOCK_TABLE_SIZE) : new Uint8Array(BLOCK_TABLE_SIZE);
     this.bRipLo    = new Int32Array(BLOCK_TABLE_SIZE);
     this.bRipHi    = new Int32Array(BLOCK_TABLE_SIZE);
-    this.bPhysP1   = new Int32Array(BLOCK_TABLE_SIZE);
-    this.bEpoch1   = new Uint32Array(BLOCK_TABLE_SIZE);
-    this.bPhysP2   = new Int32Array(BLOCK_TABLE_SIZE); // -1 if single-page
-    this.bEpoch2   = new Uint32Array(BLOCK_TABLE_SIZE);
-    this.bMapEpoch = new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bRip64I32 = buf ? new Int32Array(buf, L.offBRip64, BLOCK_TABLE_SIZE * 2) : new Int32Array(BLOCK_TABLE_SIZE * 2);
+    this.bPhysP1   = buf ? new Int32Array(buf, L.offBPhysP1, BLOCK_TABLE_SIZE) : new Int32Array(BLOCK_TABLE_SIZE);
+    this.bEpoch1   = buf ? new Uint32Array(buf, L.offBEpoch1, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bPhysP2   = buf ? new Int32Array(buf, L.offBPhysP2, BLOCK_TABLE_SIZE) : new Int32Array(BLOCK_TABLE_SIZE); // -1 if single-page
+    this.bEpoch2   = buf ? new Uint32Array(buf, L.offBEpoch2, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bMapEpoch = buf ? new Uint32Array(buf, L.offBMapEpoch, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
     this.bStart    = new Int32Array(BLOCK_TABLE_SIZE);
     this.bCount    = new Uint16Array(BLOCK_TABLE_SIZE);
-    this.bStartBase = new Int32Array(BLOCK_TABLE_SIZE);
-    this.bEndBase   = new Int32Array(BLOCK_TABLE_SIZE);
+    this.bStartBase = buf ? new Int32Array(buf, L.offBStartBase, BLOCK_TABLE_SIZE) : new Int32Array(BLOCK_TABLE_SIZE);
+    this.bEndBase   = buf ? new Int32Array(buf, L.offBEndBase, BLOCK_TABLE_SIZE) : new Int32Array(BLOCK_TABLE_SIZE);
     this.bEndRipLo  = new Int32Array(BLOCK_TABLE_SIZE);
     this.bEndRipHi  = new Int32Array(BLOCK_TABLE_SIZE);
+    this.bEndRip64I32 = buf ? new Int32Array(buf, L.offBEndRip64, BLOCK_TABLE_SIZE * 2) : new Int32Array(BLOCK_TABLE_SIZE * 2);
     this.bBatchKind = new Uint8Array(BLOCK_TABLE_SIZE);
 
+    // Hotness counters & uncompilable hint (for runtime Wasm hot-region compiler)
+    this.bHotCount = new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bRegion   = new Int16Array(BLOCK_TABLE_SIZE).fill(-1);
+    this.bIndirectTargets = new Map(); // legacy compat
+
     // Direct block-to-block chaining metadata (sound across SMC, aliases, remaps, and evictions)
-    this.bSlotVer   = new Uint32Array(BLOCK_TABLE_SIZE);
-    this.bTakenSlot = new Int32Array(BLOCK_TABLE_SIZE).fill(-1);
-    this.bTakenVer  = new Uint32Array(BLOCK_TABLE_SIZE);
-    this.bTakenGen  = new Uint32Array(BLOCK_TABLE_SIZE);
-    this.bFallSlot  = new Int32Array(BLOCK_TABLE_SIZE).fill(-1);
-    this.bFallVer   = new Uint32Array(BLOCK_TABLE_SIZE);
-    this.bFallGen   = new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bSlotVer   = buf ? new Uint32Array(buf, L.offBSlotVer, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bTakenSlot = (buf ? new Int32Array(buf, L.offBTakenSlot, BLOCK_TABLE_SIZE) : new Int32Array(BLOCK_TABLE_SIZE)).fill(-1);
+    this.bTakenVer  = buf ? new Uint32Array(buf, L.offBTakenVer, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bTakenGen  = buf ? new Uint32Array(buf, L.offBTakenGen, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bFallSlot  = (buf ? new Int32Array(buf, L.offBFallSlot, BLOCK_TABLE_SIZE) : new Int32Array(BLOCK_TABLE_SIZE)).fill(-1);
+    this.bFallVer   = buf ? new Uint32Array(buf, L.offBFallVer, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
+    this.bFallGen   = buf ? new Uint32Array(buf, L.offBFallGen, BLOCK_TABLE_SIZE) : new Uint32Array(BLOCK_TABLE_SIZE);
     this.chainGen   = 1;
 
     this.hits = 0;
     this.misses = 0;
     this.flushes = 0;
     this.blocksDecoded = 0;
+    this.onFlush = null;
   }
 
   bumpChainGen() {
@@ -168,11 +183,15 @@ export class DecodeCache {
   flush() {
     this.bValid.fill(0);
     this.bBatchKind.fill(0);
+    this.bHotCount.fill(0);
+    this.bRegion.fill(-1);
+    this.bIndirectTargets.clear();
     this.bTakenSlot.fill(-1);
     this.bFallSlot.fill(-1);
     this.poolTop = 0;
     this.bumpChainGen();
     this.flushes++;
+    if (this.onFlush) this.onFlush();
   }
 
   hashSlot(ripLo, ripHi) {
@@ -425,15 +444,25 @@ export class DecodeCache {
       }
     }
 
-    // Mark EVERY spanned physical page in mem.codePages so any guest write invalidates us
-    mem.codePages[pPage1] = 1;
-    if (pPage2 >= 0) mem.codePages[pPage2] = 1;
+    // Mark exact spanned 64-byte physical code lines in mem.codeLines (eliminates false SMC on same-page data!)
+    const lastBase = (startIdx + count - 1) * OP_STRIDE;
+    const lastLen = ops[lastBase + 5];
+    const effEndLo = (ops[lastBase + 6] + (lastLen > 0 ? lastLen : 15)) | 0;
+    const totalLen = Math.max(1, (effEndLo - startRipLo) >>> 0);
+    const firstOff = firstPhys & 0xfff;
+    const len1 = Math.min(totalLen, 4096 - firstOff);
+    mem.markCodeRange(firstPhys, len1);
+    if (pPage2 >= 0 && totalLen > len1) {
+      mem.markCodeRange(pPage2 << 12, Math.min(4096, totalLen - len1));
+    }
 
     const slot = this.hashSlot(startRipLo, startRipHi);
     this.bSlotVer[slot]   = ((this.bSlotVer[slot] + 1) >>> 0) || 1;
     this.bValid[slot]     = 1;
     this.bRipLo[slot]     = startRipLo;
     this.bRipHi[slot]     = startRipHi;
+    this.bRip64I32[slot << 1]       = startRipLo;
+    this.bRip64I32[(slot << 1) | 1] = startRipHi;
     this.bPhysP1[slot]    = pPage1;
     this.bEpoch1[slot]    = epoch1;
     this.bPhysP2[slot]    = pPage2;
@@ -445,6 +474,11 @@ export class DecodeCache {
     this.bEndBase[slot]   = (startIdx + count) * OP_STRIDE;
     this.bEndRipLo[slot]  = curLo;
     this.bEndRipHi[slot]  = curHi;
+    this.bEndRip64I32[slot << 1]       = curLo;
+    this.bEndRip64I32[(slot << 1) | 1] = curHi;
+    this.bHotCount[slot] = 0;
+    this.bRegion[slot]   = -1;
+    this.bIndirectTargets.delete(slot);
     let batchKind = 0;
     if (count === 3) {
       const b0 = startIdx * OP_STRIDE;
@@ -624,8 +658,14 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
     break;
   }
 
-  // Fallback for rare prefix combinations (32-bit addr override, REP, LOCK)
-  if (op < 0 || p67 || rep !== 0 || lock) return makeFallback();
+  // PAUSE (F3 90) -> architectural NOP
+  if (rep === 0xf3 && op === 0x90 && (rex & 1) === 0 && !p67 && !lock) {
+    _dec.kind = OP_NOP; _dec.packed = 0; _dec.disp = 0; _dec.immLo = 0; _dec.immHi = 0; _dec.meta = 0; _dec.endsBlock = false;
+    return _dec;
+  }
+
+  // Fallback for rare prefix combinations (32-bit addr override, REP, or LOCK except 0F BA bit-test)
+  if (op < 0 || p67 || rep !== 0 || (lock && op !== 0x0f)) return makeFallback();
 
   const rexW = (rex & 8) !== 0;
   const rexR = (rex & 4) !== 0;
@@ -901,6 +941,14 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
       return emit(OP_LEA_R64, pack(_ea.reg, 0, _ea.base, _ea.idx, _ea.scale, 0, _ea.mode, 0, 0), _ea.disp);
     }
 
+    // POP m64 (0x8F /0, non-RSP base/idx so EA does not depend on post-increment RSP)
+    case 0x8f: {
+      if (p66 && !rexW) return makeFallback();
+      if (!decodeModRmStatic(readByte, readI8, readI32, false, rexX, rexB)) return makeFallback();
+      if (!_ea.isMem || (_ea.reg & 7) !== 0 || _ea.base === 4 || _ea.idx === 4) return makeFallback();
+      return emit(OP_POP_M64, pack(0, 0, _ea.base, _ea.idx, _ea.scale, segOv, _ea.mode, 0, 0), _ea.disp);
+    }
+
     // Shift/Rotate r64|32 by imm8 (0xC1) or 1 (0xD1)
     case 0xc1: case 0xd1: {
       if (opSize !== 8 && opSize !== 4) return makeFallback();
@@ -917,6 +965,16 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
         0,
         cnt,
       );
+    }
+
+    // Shift/Rotate r64 by CL (0xD3)
+    case 0xd3: {
+      if (!rexW) return makeFallback();
+      if (!decodeModRmStatic(readByte, readI8, readI32, false, rexX, rexB)) return makeFallback();
+      if (_ea.isMem) return makeFallback();
+      const sub = _ea.reg & 7;
+      if (sub === 2 || sub === 3 || sub === 6) return makeFallback();
+      return emit(OP_SHIFT64_RCL, pack(_ea.rm, 0, 0, 0, 0, 0, 0, 0, sub));
     }
 
     // RET (0xC3) & RET imm16 (0xC2)
@@ -1001,6 +1059,10 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
       );
     }
 
+    // CLD (0xFC) / STD (0xFD)
+    case 0xfc: return emit(OP_CLD, 0);
+    case 0xfd: return emit(OP_STD, 0);
+
     // Group 3 byte: TEST r/m8, imm8 (0xF6 /0)
     case 0xf6: {
       if (!decodeModRmStatic(readByte, readI8, readI32, false, rexX, rexB)) return makeFallback();
@@ -1039,6 +1101,9 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
         if (!_ea.isMem) return emit(OP_DEC_R64, pack(_ea.rm, 0, 0, 0, 0, 0, 0, 0, 0));
         return emit(OP_DEC_M64, pack(0, 0, _ea.base, _ea.idx, _ea.scale, segOv, _ea.mode, 0, 0), _ea.disp);
       }
+      if (sub === 2 && _ea.isMem && (!p66 || rexW)) {
+        return emit(OP_CALL_M64, pack(0, 0, _ea.base, _ea.idx, _ea.scale, segOv, _ea.mode, 0, 0), _ea.disp, 0, 0, true);
+      }
       if (sub === 4 && !_ea.isMem) {
         return emit(OP_JMP_R64, pack(_ea.rm, 0, 0, 0, 0, 0, 0, 0, 0), 0, 0, 0, true);
       }
@@ -1052,6 +1117,7 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
     case 0x0f: {
       const op2 = readByte();
       if (op2 < 0) return makeFallback();
+      if (lock && op2 !== 0xba) return makeFallback();
 
       // RDTSC (0F 31)
       if (op2 === 0x31) {
@@ -1122,11 +1188,12 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
         );
       }
 
-      // BT/BTS/BTR/BTC r/m, imm8 (0F BA /4..7)
+      // BT/BTS/BTR/BTC r/m, imm8 (0F BA /4..7; LOCK allowed only on memory BTS/BTR/BTC)
       if (op2 === 0xba && opSize !== 2) {
         if (!decodeModRmStatic(readByte, readI8, readI32, false, rexX, rexB)) return makeFallback();
         const sub = _ea.reg & 7;
         if (sub < 4) return makeFallback();
+        if (lock && (!_ea.isMem || sub === 4)) return makeFallback();
         const imm = readByte();
         if (imm < 0) return makeFallback();
         if (!_ea.isMem) {

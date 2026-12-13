@@ -104,8 +104,8 @@ export function encodeFloat80(val) {
 }
 
 export class X87Fpu {
-  constructor() {
-    this.regs = new Float64Array(8);
+  constructor(sharedBuf = null, sharedOffset = 0) {
+    this.regs = sharedBuf ? new Float64Array(sharedBuf, sharedOffset, 8) : new Float64Array(8);
     this.fcw = 0x037f;
     this.fsw = 0x0000;
     this.ftw = 0xffff; // all 8 physical slots empty (11b each)
