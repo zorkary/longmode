@@ -5,11 +5,27 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { QmpClient } from './qmp.mjs';
+import { bootScreen } from './guest-screen.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
 const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function waitForShell(nextFrame, declineTour, attempts = 120) {
+  let previous = 'booting';
+  let answered = false;
+  for (let i = 0; i < attempts; i++) {
+    const state = bootScreen(await nextFrame());
+    if (state === 'shell' && previous === 'shell') return;
+    if (state === 'tour' && previous === 'tour' && !answered) {
+      await declineTour();
+      answered = true;
+    }
+    previous = state;
+  }
+  throw new Error('Timed out waiting for the TempleOS shell after startup');
+}
 
 export function parseIrq14Counters(irqText) {
   if (typeof irqText !== 'string' || irqText.trim().length === 0) {
@@ -492,9 +508,15 @@ export async function runCli(argv, root = rootDir) {
   async function bootToCleanPrompt(qmp) {
     await defaultSleep(2500);
     await qmp.sendKey(['1']); // Drive C from TempleOS Boot Loader
-    await defaultSleep(8000); // Boot kernel, Adam, AutoComplete, and Tip of the Day
-    await qmp.sendKey(['n']); // Answer "Take Tour(y or n)?" -> NO
-    await defaultSleep(2500); // Allow Tour dismissal before checking disk quiescence
+    const stage = fs.mkdtempSync(path.join(tmpDir, '.prompt-'));
+    try {
+      await waitForShell(async () => {
+        await defaultSleep(500);
+        return qmp.screendumpPng(path.join(stage, 'boot.ppm'), path.join(stage, 'boot.png'));
+      }, () => qmp.sendKey(['n']));
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true });
+    }
   }
 
   async function capture(qmp) {

@@ -4,63 +4,11 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { findQuestion } from './guest-screen.mjs';
 import { QmpClient } from './qmp.mjs';
 import { inspectIso, requireVerifiedIso } from './verify-iso.mjs';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-// Normalize each 8x8 glyph to a two-color mask, independent of text color.
-// Learn the shared letters and punctuation from the live CD's own question.
-function glyphRows({ rgba, width, height }) {
-  if (width !== 640 || height !== 480 || rgba.length !== width * height * 4) {
-    throw new Error('Unexpected installer display');
-  }
-  const rows = [];
-  for (let y = 0; y < height; y += 8) {
-    const row = [];
-    for (let x = 0; x < width; x += 8) {
-      const start = (y * width + x) * 4;
-      let mask = '';
-      for (let dy = 0; dy < 8; dy++) {
-        for (let dx = 0; dx < 8; dx++) {
-          const i = start + (dy * width + dx) * 4;
-          mask += rgba[i] === rgba[start] && rgba[i + 1] === rgba[start + 1] &&
-            rgba[i + 2] === rgba[start + 2] ? '0' : '1';
-        }
-      }
-      row.push(mask.includes('1') ? mask : '');
-    }
-    rows.push(row);
-  }
-  return rows;
-}
-
-function findQuestion(frame, phrase, known = new Map([[' ', '']])) {
-  for (const row of glyphRows(frame)) {
-    for (const gap of ['', ' ']) {
-      const text = phrase + gap + '(y or n)?';
-      for (let x = 0; x <= row.length - text.length; x++) {
-        if (!row[x] || row[x + phrase.length + gap.length + 2]) continue;
-        const alphabet = new Map(known);
-        const used = new Set(known.values());
-        let i = 0;
-        for (; i < text.length; i++) {
-          const glyph = row[x + i];
-          const ch = text[i];
-          if (alphabet.has(ch)) {
-            if (alphabet.get(ch) !== glyph) break;
-          } else {
-            if (used.has(glyph)) break;
-            alphabet.set(ch, glyph);
-            used.add(glyph);
-          }
-        }
-        if (i === text.length) return alphabet;
-      }
-    }
-  }
-  return null;
-}
 
 export function installerAlphabet(frame) {
   return findQuestion(frame, 'onto hard drive');

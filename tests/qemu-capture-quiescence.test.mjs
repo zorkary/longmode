@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import { QmpClient } from '../tools/qmp.mjs';
 import {
   captureArgs,
+  waitForShell,
   runCli,
   withCaptureSocket,
   parseIrq14,
@@ -16,6 +17,45 @@ import {
   waitForQuiescentPrompt,
   captureQuiescentSnapshot,
 } from '../tools/qemu-capture.mjs';
+
+// Synthetic 8x8 masks, not guest glyphs. The tour question stays in scrollback.
+function bootFrame(question, prompt = '') {
+  const rgba = Buffer.alloc(640 * 480 * 4);
+  for (const [row, text] of [[8, 'Directory of C:/Home'], [32, question], [34, prompt]]) {
+    for (let x = 0; x < text.length; x++) {
+      if (text[x] === ' ') continue;
+      for (let bit = 0; bit < 7; bit++) {
+        if (text.charCodeAt(x) & (1 << bit)) rgba[((8 * row + 1) * 640 + 8 * (x + 1) + bit) * 4] = 255;
+      }
+    }
+  }
+  return { width: 640, height: 480, rgba };
+}
+
+test('slow boot waits for the tour and accepts only a stable shell, without typing twice', async () => {
+  const text = 'Take Tour(y or n)?';
+  const booting = bootFrame('');
+  const tour = bootFrame(text);
+  const ready = bootFrame(text, 'C:/Home>');
+  const frames = [booting, tour, booting, tour, tour, tour, tour, ready, booting, ready, ready];
+  let sent = 0;
+  await waitForShell(() => frames.shift(), () => {
+    assert.equal(frames.length, 6);
+    sent++;
+  }, frames.length);
+  assert.equal(sent, 1);
+  assert.equal(frames.length, 0);
+  await waitForShell(() => ready, () => assert.fail('must not type into an open shell'), 2);
+});
+
+test('idle at a question, an incomplete prompt or a wrong directory cannot pass capture', async () => {
+  for (const prompt of ['', 'C:/Home', 'C:/Work>']) {
+    const frame = bootFrame('Take Tour(y or n)?', prompt);
+    let sent = 0;
+    await assert.rejects(waitForShell(() => frame, () => { sent++; }, 4), /waiting for the TempleOS shell/);
+    assert.equal(sent, 1);
+  }
+});
 
 const IDLE_REGS = 'CPU#0\nRIP=000000000000cc3a RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1\n';
 const ACTIVE_REGS = 'CPU#0\nRIP=000000000000cc38 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=0\n';
