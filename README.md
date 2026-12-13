@@ -15,7 +15,7 @@ This repository is **source-only**. It does not include any TempleOS ISO, disk i
 
 ## Quick Start (No Guest Assets Required)
 
-Requires **Node.js 20+**. All 59 asset-free unit, block-chain collision, SMC invalidation, loop-batching parity, lifecycle race, differential fuzz, x87, VGA register/flush, device, TOSNAP v1/v2 streaming snapshot, pager, bridge-hardening, benchmark-stats, and chunked-disk tests run offline with zero guest images:
+Requires **Node.js 20+**. All 68 asset-free unit, block-chain collision, SMC invalidation, loop-batching parity, lifecycle race, differential fuzz, x87, VGA register/flush, device, TOSNAP v1/v2 streaming snapshot, pager, bridge-hardening, benchmark-stats, QEMU quiescence, and chunked-disk tests run offline with zero guest images:
 
 ```bash
 npm test

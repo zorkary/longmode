@@ -52,7 +52,7 @@ All programs below were tested unmodified from the installed TempleOS V5.03 file
 
 | Environment | Status | Notes |
 | :--- | :--- | :--- |
-| Node.js 20+ (tested on Node v26.15.0, Apple Silicon macOS) | **Verified** | 59/59 asset-free public tests + synthetic example pass; headless guest verification, preset parity, and isolated QEMU black-box oracle pass. |
+| Node.js 20+ (tested on Node v26.15.0, Apple Silicon macOS) | **Verified** | 68/68 asset-free public tests + synthetic example pass; headless guest verification, preset parity, and isolated QEMU black-box oracle pass. |
 | Desktop Google Chrome (`159.x`, strict CSP, Apple Silicon macOS) | **Verified** | Interactive shell, unmodified `Titanium`/`Varoom`, loopback, Slow 4G, and multi-cycle fault/lifecycle checks passed with zero CSP/console/worker errors. |
 | Chrome Emulated Mobile (`448x997`, DPR 3) | **Emulated only** | Synthetic DevTools emulation only. **Not a physical phone measurement.** |
 | Safari / WebKit | **Not measured** | `safaridriver` remote automation is disabled on the test host; untested (including `SharedArrayBuffer` / COOP-COEP and `DecompressionStream`). |
