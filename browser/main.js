@@ -23,7 +23,11 @@ const vkeyButtons = Array.from(document.querySelectorAll('button.vkey'));
 const vmodButtons = Array.from(document.querySelectorAll('button.vmod'));
 
 let worker = null;
-let isPaused = false;
+let bootController = null;
+let isPaused = true;
+let manualPause = false;
+let pageHidden = false;
+let resetting = false;
 let isDisposed = false;
 let lastPointerX = null;
 let lastPointerY = null;
@@ -54,6 +58,7 @@ let touchMoved = false;
 // Telemetry state exposed read-only for automated benchmarking
 const metrics = {
   ready: false,
+  wasmMode: 'off',
   ramProfile: '256',
   pagedMode: false,
   diskMode: 'chunked',
@@ -222,27 +227,157 @@ function scheduleMouseClick(button) {
   activeClickTimers.add(t);
 }
 
-async function fetchCapabilities() {
+const MiB = 1024 * 1024;
+const MAX_SNAPSHOT = 600 * MiB;
+const MAX_DISK = 128 * MiB;
+const MAX_MANIFEST = 2 * MiB;
+const bridgeEncoder = new TextEncoder();
+const bridgeSizes = [];
+let bridgeBytes = 0;
+
+function retainBridgeMessage(message) {
+  if (typeof message !== 'string' || message.length > 4096) return;
+  const history = metrics.bridgeMessages;
+  // The benchmark clears the exposed array in place between runs.
+  if (!history.length) {
+    bridgeSizes.length = 0;
+    bridgeBytes = 0;
+  }
+  const size = bridgeEncoder.encode(message).byteLength;
+  while (history.length >= 128 || bridgeBytes + size > 64 * 1024) {
+    history.shift();
+    bridgeBytes -= bridgeSizes.shift();
+  }
+  history.push(message);
+  bridgeSizes.push(size);
+  bridgeBytes += size;
+  bridgeEl.textContent = `bridge rx (${history.length}): ${message}`;
+}
+
+async function fetchBytes(url, label, limit, signal) {
+  const response = await fetch(url, { signal });
+  signal.throwIfAborted();
+  const reader = response.body?.getReader();
+  const tooLarge = `${label} exceeds byte limit`;
   try {
-    const resp = await fetch('/browser/capabilities.json');
-    if (resp.ok) return await resp.json();
+    if (!response.ok) throw new Error(`Failed to fetch ${label}: HTTP ${response.status}`);
+    if (Number(response.headers.get('Content-Length')) > limit) throw new Error(tooLarge);
+    if (!reader) throw new Error(`Missing ${label} stream`);
+    // Bound decoded bytes even for compressed responses or missing length headers.
+    let bytes = new Uint8Array(0);
+    let used = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      const next = used + value.byteLength;
+      if (next > limit) throw new Error(tooLarge);
+      if (next > bytes.length) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(next, bytes.length * 2, 16384)));
+        grown.set(bytes);
+        bytes = grown;
+      }
+      bytes.set(value, used);
+      used = next;
+    }
+    return used === bytes.length ? bytes.buffer : bytes.buffer.slice(0, used);
+  } catch (err) {
+    reader?.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader?.releaseLock();
+  }
+}
+
+async function fetchCapabilities(signal) {
+  try {
+    const bytes = await fetchBytes('/browser/capabilities.json', 'capabilities', 64 * 1024, signal);
+    return JSON.parse(new TextDecoder().decode(bytes));
   } catch {}
   return null;
 }
 
-async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null } = {}) {
-  clearError();
+function releaseInput() {
   clearPendingInputTimers();
   releaseLatchedModifiers(false);
-  isDisposed = false;
-  isPaused = false;
+  mobileKbd.value = '';
+  lastPointerX = lastPointerY = null;
+  if (worker && metrics.ready) worker.postMessage({ type: 'releaseAllKeys' });
+}
+
+function syncPause() {
+  if (!worker || !metrics.ready || resetting) return;
+  const pause = manualPause || pageHidden || document.hidden;
+  if (pause === isPaused) return;
+  isPaused = pause;
+  if (pause) releaseInput();
+  worker.postMessage({ type: pause ? 'pause' : 'resume' });
+  setStatus(`${pause ? 'Paused' : 'Running'} (wasm=${metrics.wasmMode})`);
+}
+
+function stopBoot() {
+  bootController?.abort();
+  bootController = null;
+  worker?.terminate();
+  worker = null;
   metrics.ready = false;
+  isPaused = true;
+  resetting = false;
+  manualPause = false;
+  releaseInput();
+  mobileKbd.blur();
+  setInteractiveControlsEnabled(false);
+  btnDispose.disabled = false;
+  btnDispose.textContent = 'Reload';
+  isDisposed = true;
+}
+
+function dispose() {
+  stopBoot();
+  setStatus('Disposed (memory released)');
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+}
+
+async function bootEmulator(options = {}) {
+  stopBoot();
+  const controller = new AbortController();
+  bootController = controller;
+  try {
+    await startBoot(options, controller.signal);
+  } catch (err) {
+    if (controller.signal.aborted) return;
+    stopBoot();
+    setStatus('Startup failed');
+    showError(err.message);
+    throw err;
+  }
+}
+
+async function startBoot({ localSnapshotBuffer = null, localDiskBuffer = null }, signal) {
+  clearError();
+  btnDispose.textContent = 'Dispose';
+  btnToggle.textContent = 'Pause';
+  isDisposed = false;
+  metrics.wasmMode = 'off';
+  metrics.latestStats = null;
+  metrics.firstFrameMs = 0;
+  metrics.workerInitMs = 0;
+  metrics.ramSize = 0;
+  metrics.speakerState = { enabled: false, hz: 0 };
+  statsEl.textContent = 'waiting for worker...';
+  speakerEl.textContent = 'speaker: off';
+  bridgeEl.textContent = 'bridge: idle';
   metrics.pagedMode = false;
   metrics.framesReceived = 0;
   metrics.statsHistory = [];
   metrics.bridgeMessages = [];
   metrics.errors = [];
   metrics.diskManifestBytes = 0;
+  metrics.fetchDiskMs = 0;
+  metrics.decompressDiskMs = 0;
+  metrics.fetchSnapshotMs = 0;
+  metrics.snapshotTransferBytes = 0;
   metrics.diskTransferBytes = 0;
   metrics.diskChunksFetched = 0;
   metrics.diskCachedBytes = 0;
@@ -253,21 +388,24 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
   const ramParam = params.get('ram') || '256';
   const ramProfile = (ramParam === '128' || ramParam === '512') ? ramParam : '256';
   const pagedParam = params.get('paged');
-  const wasmParam = params.get('wasm') || 'jit';
-  const wasmMode = (wasmParam === 'off' || wasmParam === 'interp' || wasmParam === 'jit') ? wasmParam : 'jit';
+  const wasmParam = params.get('wasm');
+  const wantsWasm = wasmParam === 'interp' || wasmParam === 'jit';
   const diskMode = localDiskBuffer ? 'local' : (params.get('disk') === 'full' ? 'full' : 'chunked');
   metrics.ramProfile = ramProfile;
   metrics.diskMode = diskMode;
-  metrics.wasmMode = wasmMode;
-
-  let usePaged = false;
-  if (!localSnapshotBuffer && ramProfile === '256' && pagedParam !== '0') {
-    const caps = await fetchCapabilities();
-    if (caps?.paged256m || pagedParam === '1') {
-      usePaged = true;
-    }
-  }
+  const canPage = !localSnapshotBuffer && ramProfile === '256' && pagedParam !== '0';
+  const caps = canPage || wantsWasm ? await fetchCapabilities(signal) : null;
+  signal.throwIfAborted();
+  const wasmMode = wantsWasm && caps?.wasmEnabled === true ? wasmParam : 'off';
+  const usePaged = canPage && (caps?.paged256m === true || pagedParam === '1');
   metrics.pagedMode = usePaged;
+  // A missing pack on a new checkout is different from a damaged or
+  // explicitly selected pack. Never substitute a diagnostic for the latter.
+  const diagnostic = !localSnapshotBuffer && !params.has('ram') && !params.has('disk') &&
+    !params.has('paged') && caps?.v1_256m === false && caps.paged256m === false &&
+    caps.v1_512m === false && caps.v1_128m === false && caps.diskChunks === false;
+  metrics.diagnostic = diagnostic;
+  canvas.setAttribute('aria-label', diagnostic ? 'VGA hardware test' : 'TempleOS 640x480 display');
 
   const snapUrl = usePaged
     ? '/snapshots/templeos-v503-256m-paged.tosnap.gz'
@@ -280,82 +418,86 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
   let diskBuf = null;
   let diskManifest = null;
 
-  if (localSnapshotBuffer) {
+  if (diagnostic) {
+    metrics.diskMode = 'none';
+    snapBuf = await fetchBytes('/browser/diagnostic.tosnap.gz', 'diagnostic', MiB, signal);
+    signal.throwIfAborted();
+    metrics.snapshotTransferBytes = snapBuf.byteLength;
+  } else if (localSnapshotBuffer) {
     snapBuf = localSnapshotBuffer;
     metrics.fetchSnapshotMs = 0;
     metrics.snapshotTransferBytes = snapBuf.byteLength;
     if (localDiskBuffer) {
       diskBuf = localDiskBuffer;
-      metrics.fetchDiskMs = 0;
-      metrics.decompressDiskMs = 0;
       metrics.diskTransferBytes = diskBuf.byteLength;
     }
-  } else if (diskMode === 'chunked') {
-    setStatus(`Fetching ${ramProfile} MiB${usePaged ? ' paged' : ''} snapshot & chunk manifest...`);
-    const [snapResp, manifestResp] = await Promise.all([
-      fetch(snapUrl),
-      fetch('/snapshots/disk-chunks/manifest.json'),
-    ]);
-    if (!snapResp.ok) throw new Error(`Failed to fetch snapshot: HTTP ${snapResp.status}`);
-    if (!manifestResp.ok) throw new Error(`Failed to fetch disk manifest: HTTP ${manifestResp.status}`);
-
-    const tSnap0 = performance.now();
-    snapBuf = await snapResp.arrayBuffer();
-    metrics.fetchSnapshotMs = performance.now() - tSnap0;
-    metrics.snapshotTransferBytes = snapBuf.byteLength;
-
-    const tMan0 = performance.now();
-    const manifestText = await manifestResp.text();
-    metrics.fetchDiskMs = performance.now() - tMan0;
-    metrics.diskManifestBytes = new TextEncoder().encode(manifestText).byteLength;
-    metrics.decompressDiskMs = 0;
-    diskManifest = JSON.parse(manifestText);
   } else {
-    setStatus(`Fetching ${ramProfile} MiB snapshot and full disk...`);
-    const [snapResp, diskResp] = await Promise.all([
-      fetch(snapUrl),
-      fetch('/snapshots/templeos-base.raw.gz'),
+    const chunked = diskMode === 'chunked';
+    setStatus(`Fetching ${ramProfile} MiB${usePaged ? ' paged' : ''} snapshot & ${chunked ? 'chunk manifest' : 'full disk'}...`);
+    const diskRequest = chunked
+      ? fetchBytes('/snapshots/disk-chunks/manifest.json', 'disk manifest', MAX_MANIFEST, signal)
+      : fetchBytes('/snapshots/templeos-base.raw.gz', 'disk', MAX_DISK + MiB, signal);
+    const timed = async (request) => {
+      const buffer = await request;
+      return { buffer, ms: performance.now() - tBoot0 };
+    };
+    const [snapshot, disk] = await Promise.all([
+      timed(fetchBytes(snapUrl, 'snapshot', MAX_SNAPSHOT, signal)),
+      timed(diskRequest),
     ]);
-    if (!snapResp.ok) throw new Error(`Failed to fetch snapshot: HTTP ${snapResp.status}`);
-    if (!diskResp.ok) throw new Error(`Failed to fetch disk: HTTP ${diskResp.status}`);
-
-    const tSnap0 = performance.now();
-    snapBuf = await snapResp.arrayBuffer();
-    metrics.fetchSnapshotMs = performance.now() - tSnap0;
+    signal.throwIfAborted();
+    snapBuf = snapshot.buffer;
+    metrics.fetchSnapshotMs = snapshot.ms;
     metrics.snapshotTransferBytes = snapBuf.byteLength;
-
-    const tDisk0 = performance.now();
-    const diskGzBuf = await diskResp.arrayBuffer();
-    metrics.fetchDiskMs = performance.now() - tDisk0;
-    metrics.diskTransferBytes = diskGzBuf.byteLength;
-
-    setStatus('Decompressing disk...');
-    const tDecomp0 = performance.now();
-    const diskRaw = await gunzipBytes(new Uint8Array(diskGzBuf));
-    metrics.decompressDiskMs = performance.now() - tDecomp0;
-    diskBuf = diskRaw.buffer;
+    metrics.fetchDiskMs = disk.ms;
+    if (chunked) {
+      metrics.diskManifestBytes = disk.buffer.byteLength;
+      diskManifest = JSON.parse(new TextDecoder().decode(disk.buffer));
+      if (!diskManifest || typeof diskManifest !== 'object') throw new Error('Invalid disk manifest');
+    } else {
+      metrics.diskTransferBytes = disk.buffer.byteLength;
+      setStatus('Decompressing disk...');
+      const tDecomp0 = performance.now();
+      const diskRaw = await gunzipBytes(new Uint8Array(disk.buffer), { maxBytes: MAX_DISK, signal });
+      signal.throwIfAborted();
+      metrics.decompressDiskMs = performance.now() - tDecomp0;
+      diskBuf = diskRaw.buffer;
+    }
   }
 
   setStatus('Starting Web Worker...');
   const tInit0 = performance.now();
   worker = new Worker('/src/worker/emulator-worker.js', { type: 'module' });
+  let diagnosticFinishing = false;
+  let paletteSize = 0;
 
   worker.onmessage = (ev) => {
+    if (signal.aborted) return;
     const msg = ev.data;
     if (!msg) return;
 
     if (msg.type === 'ready') {
       metrics.ready = true;
+      metrics.wasmMode = msg.wasmMode === 'jit' || msg.wasmMode === 'interp' ? msg.wasmMode : 'off';
       metrics.ramSize = msg.header?.ramSize || 0;
       metrics.workerInitMs = performance.now() - tInit0;
       const ramLabel = metrics.ramSize ? `${Math.round(metrics.ramSize / (1024 * 1024))} MiB` : `${ramProfile} MiB`;
       const modeLabel = usePaged ? 'paged non-isolated' : 'v1';
-      setStatus(`Running ${msg.header.guest.os} ${msg.header.guest.version} (${ramLabel} ${modeLabel}, wasm=${wasmMode}, ${diskMode} disk)`);
+      if (diagnostic) {
+        worker.postMessage({ type: 'keyDown', code: 'KeyA' });
+        worker.postMessage({ type: 'keyUp', code: 'KeyA' });
+      }
+      syncPause();
+      if (diagnostic) {
+        setStatus('Hardware check · synthetic guest · no TempleOS image');
+        return;
+      }
+      setStatus(`${isPaused ? 'Paused' : 'Running'} ${msg.header.guest.os} ${msg.header.guest.version} (${ramLabel} ${modeLabel}, wasm=${metrics.wasmMode}, ${diskMode} disk)`);
       setInteractiveControlsEnabled(true);
       btnToggle.textContent = 'Pause';
       btnDispose.disabled = false;
       btnDispose.textContent = 'Dispose';
-      canvas.focus();
+      if (!document.hidden) canvas.focus();
       return;
     }
 
@@ -365,6 +507,7 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
       }
       metrics.framesReceived++;
       const pixels = new Uint8ClampedArray(msg.buffer);
+      if (diagnostic) paletteSize = new Set(new Uint32Array(msg.buffer)).size;
       const imgData = new ImageData(pixels, msg.width, msg.height);
       ctx.putImageData(imgData, 0, 0);
       // Immediately return buffer to Worker's bounded 2-frame pool
@@ -426,57 +569,39 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
     }
 
     if (msg.type === 'bridge') {
-      metrics.bridgeMessages.push(msg.message);
-      bridgeEl.textContent = `bridge rx (${metrics.bridgeMessages.length}): ${msg.message}`;
+      retainBridgeMessage(msg.message);
+      if (diagnostic && msg.message === 'KEY:1e') {
+        diagnosticFinishing = true;
+        worker.postMessage({ type: 'pause', finalFrame: true });
+      }
       return;
     }
 
-    if (msg.type === 'paused') {
-      isPaused = true;
-      clearPendingInputTimers();
-      releaseLatchedModifiers(false);
-      btnToggle.textContent = 'Resume';
-      setStatus('Paused');
-      return;
-    }
-
-    if (msg.type === 'resumed') {
-      isPaused = false;
-      btnToggle.textContent = 'Pause';
-      setStatus('Running');
+    if (msg.type === 'paused' && diagnosticFinishing) {
+      const ok = paletteSize === 16 && metrics.bridgeMessages.includes('KEY:1e');
+      stopBoot();
+      btnDispose.textContent = 'Run again';
+      statsEl.textContent = 'Synthetic x86-64 guest · 640 × 480 VGA · no disk';
+      setStatus(ok ? 'Hardware check passed · no TempleOS image' : 'Hardware check failed');
       return;
     }
 
     if (msg.type === 'resetDone') {
       clearError();
-      clearPendingInputTimers();
-      releaseLatchedModifiers(false);
-      setStatus(isPaused ? 'Reset (Paused)' : 'Running (Reset)');
+      resetting = false;
+      setInteractiveControlsEnabled(true);
+      syncPause();
+      setStatus(`${isPaused ? 'Reset (Paused)' : 'Running (Reset)'} (wasm=${metrics.wasmMode})`);
       return;
     }
 
     if (msg.type === 'disposed') {
-      clearPendingInputTimers();
-      releaseLatchedModifiers(false);
-      mobileKbd.value = '';
-      mobileKbd.blur();
-      btnKbd.setAttribute('aria-expanded', 'false');
-      if (worker) {
-        worker.terminate();
-        worker = null;
-      }
-      isDisposed = true;
-      metrics.ready = false;
-      setStatus('Disposed (memory released)');
-      setInteractiveControlsEnabled(false);
-      btnDispose.disabled = false;
-      btnDispose.textContent = 'Reload';
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      dispose();
       return;
     }
 
     if (msg.type === 'error') {
+      if (!metrics.ready || resetting) stopBoot();
       metrics.errors.push(msg);
       setStatus('Guest halted on error');
       showError(`${msg.message}\n${msg.diagnostic ? JSON.stringify(msg.diagnostic, null, 2) : ''}`);
@@ -484,6 +609,8 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
   };
 
   worker.onerror = (ev) => {
+    if (signal.aborted) return;
+    stopBoot();
     const errText = `Worker error: ${ev.message || 'unknown'}`;
     metrics.errors.push({ message: errText });
     setStatus('Worker error');
@@ -498,6 +625,7 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
     worker.postMessage(
       {
         type: 'init',
+        autoStart: false,
         snapshot: snapBuf,
         diskManifest,
         diskBaseUrl: '/snapshots/disk-chunks',
@@ -511,7 +639,7 @@ async function bootEmulator({ localSnapshotBuffer = null, localDiskBuffer = null
   } else {
     const transfers = diskBuf ? [snapBuf, diskBuf] : [snapBuf];
     worker.postMessage(
-      { type: 'init', snapshot: snapBuf, disk: diskBuf, pageBaseUrl, deterministic: false, workerSlowdown, wasmMode },
+      { type: 'init', autoStart: false, snapshot: snapBuf, disk: diskBuf, pageBaseUrl, deterministic: false, workerSlowdown, wasmMode },
       transfers,
     );
   }
@@ -773,50 +901,41 @@ btnZoom.addEventListener('click', () => {
   applyZoomIndex(zoomIndex + 1);
 });
 
-window.addEventListener('blur', () => {
-  releaseLatchedModifiers(false);
-  if (worker && !isDisposed) worker.postMessage({ type: 'releaseAllKeys' });
+window.addEventListener('blur', releaseInput);
+document.addEventListener('visibilitychange', syncPause);
+window.addEventListener('pagehide', (event) => {
+  pageHidden = true;
+  if (event.persisted) syncPause();
+  else dispose();
 });
-
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    releaseLatchedModifiers(false);
-    if (worker && !isDisposed) worker.postMessage({ type: 'releaseAllKeys' });
-  }
-});
-
-window.addEventListener('pagehide', () => {
-  clearPendingInputTimers();
-  if (worker && !isDisposed) {
-    worker.postMessage({ type: 'dispose' });
-  }
+window.addEventListener('pageshow', () => {
+  pageHidden = false;
+  syncPause();
 });
 
 // ---- Controls ----
 
 btnToggle.addEventListener('click', () => {
-  if (!worker || isDisposed) return;
-  worker.postMessage({ type: isPaused ? 'resume' : 'pause' });
+  if (!metrics.ready || resetting) return;
+  manualPause = !manualPause;
+  btnToggle.textContent = manualPause ? 'Resume' : 'Pause';
+  syncPause();
 });
 
 btnReset.addEventListener('click', () => {
-  if (!worker || isDisposed) return;
-  clearPendingInputTimers();
-  releaseLatchedModifiers(false);
+  if (!metrics.ready || resetting) return;
+  // Reset restores the worker's prior run state. Keep it stopped until resetDone.
+  resetting = true;
+  isPaused = true;
+  setInteractiveControlsEnabled(false);
+  releaseInput();
+  worker.postMessage({ type: 'pause' });
   worker.postMessage({ type: 'reset' });
 });
 
 btnDispose.addEventListener('click', () => {
-  if (isDisposed) {
-    bootEmulator().catch((err) => showError(err.message));
-    return;
-  }
-  if (worker) {
-    clearPendingInputTimers();
-    releaseLatchedModifiers(false);
-    btnDispose.disabled = true;
-    worker.postMessage({ type: 'dispose' });
-  }
+  if (isDisposed) bootEmulator().catch(() => {});
+  else dispose();
 });
 
 btnPointer.addEventListener('click', () => {
@@ -848,7 +967,4 @@ window.__longmodeDemo = {
   setTouchMode,
 };
 
-bootEmulator().catch((err) => {
-  setStatus('Startup failed');
-  showError(err.stack || err.message);
-});
+bootEmulator().catch(() => {});

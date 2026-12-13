@@ -11,6 +11,7 @@
  *      real Scancode Set 1 make code, emits "KEY:<hex>\n" on port 0xE9, and halts.
  *
  * Exercises both TOSNAP v1 (full sparse) and TOSNAP v2 (demand-paged cold RAM).
+ * With displayTest: true, a v1 monitor pattern replaces steps 1 and 2.
  */
 
 import crypto from 'node:crypto';
@@ -39,16 +40,75 @@ function writeU64(ram, addr, val) {
  *   - Polls port 0x64 bit 0 until PS/2 scancode ready, reads port 0x60
  *   - Emits "KEY:" + 2 hex digits + '\n' to port 0xE9, then executes CLI + HLT
  */
-function assembleSyntheticGuest() {
+function assembleSyntheticGuest(displayTest) {
   const b = [];
   const emit = (...xs) => b.push(...xs);
   const u32 = (v) => emit(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
 
-  // 1. Select VGA Sequencer Map Mask register (index 2 = plane 0 only)
-  // mov dx, 0x3c4; mov al, 0x02; out dx, al; inc dx; mov al, 0x01; out dx, al
+  // Select Sequencer Map Mask register, leaving DX at its data port.
   emit(0x66, 0xba, 0xc4, 0x03);
   emit(0xb0, 0x02, 0xee);
   emit(0x66, 0xff, 0xc2);
+
+  if (displayTest) emitDisplayTest(b, emit, u32);
+  else emitEchoExample(b, emit, u32);
+  emitKeyboard(b, emit, u32);
+  return new Uint8Array(b);
+}
+
+function emitDisplayTest(b, emit, u32) {
+  // Mode 12h starts blank. Select planes by color, then fill a rectangle
+  // in the guest. X and width are in 8-pixel cells; Y and height are lines.
+  function rect(x, y, width, height, color, bits = 0xff, rowXor = 0) {
+    emit(0xb0, color, 0xee); // mov al, color; out dx, al
+    emit(0xbf); u32(0xa0000 + y * 80 + x);
+    emit(0xbb); u32(height);
+    emit(0xb0, bits);
+    const row = b.length;
+    emit(0xb9); u32(width);
+    emit(0xf3, 0xaa); // rep stosb
+    emit(0x83, 0xc7, 80 - width); // add edi, stride - width
+    if (rowXor) emit(0x34, rowXor); // xor al, rowXor
+    emit(0xff, 0xcb, 0x75, (row - (b.length + 4)) & 0xff); // dec ebx; jnz row
+  }
+
+  // Sweep through bright and dark hues, swapping intensities below each bar.
+  const bars = [15, 14, 10, 11, 9, 13, 12, 7, 8, 4, 5, 1, 3, 2, 6, 0];
+  bars.forEach((color, i) => {
+    rect(i * 5, 32, 5, 168, color);
+    rect(i * 5, 200, 5, 16, color ^ 8);
+  });
+
+  // Center reticle and 40-pixel registration ticks.
+  rect(0, 239, 80, 2, 8);
+  for (let x = 5; x < 80; x += 5) {
+    const half = x === 40 ? 20 : x % 10 === 0 ? 10 : 5;
+    rect(x - 1, 240 - half, 1, half * 2, 11, 0x01);
+    rect(x, 240 - half, 1, half * 2, 11, 0x80);
+  }
+  rect(38, 239, 4, 2, 15);
+
+  // Neutral steps, then mirrored line pairs converging on a 1px checker.
+  [0, 8, 7, 15].forEach((color, i) => rect(i * 20, 264, 20, 72, color));
+  [0xf0, 0xcc, 0xaa, 0xff, 0xff, 0xaa, 0xcc, 0xf0].forEach((bits, i) => {
+    rect(i * 10, 344, 10, 64, 15, bits, i === 3 || i === 4 ? 0xff : 0);
+  });
+  rect(35, 344, 10, 64, 15, 0xaa, 0xff);
+  [1, 3, 2, 6, 4, 5, 13, 12, 14, 10, 11, 9].forEach((color, i) => {
+    rect(4 + i * 6, 416, 6, 32, color);
+  });
+
+  // Single-pixel overscan lines, corner marks and top/bottom rulers.
+  for (const y of [0, 479]) rect(0, y, 80, 1, 15);
+  for (const y of [12, 460]) rect(1, y, 78, 8, 7, 0x81);
+  for (const y of [1, 448]) {
+    rect(0, y, 1, 31, 15, 0x80);
+    rect(79, y, 1, 31, 15, 0x01);
+  }
+}
+
+function emitEchoExample(b, emit, u32) {
+  // 1. Enable plane 0 only.
   emit(0xb0, 0x01, 0xee);
 
   // Draw 80 bytes (640 pixels on scanline 0) into 0xA0000:
@@ -95,8 +155,10 @@ function assembleSyntheticGuest() {
   emit(0xf7, 0xf1, 0x88, 0xd0, 0x04, 0x41, 0xe6, 0xe9);
   // mov al, 10; out 0xE9, al
   emit(0xb0, 0x0a, 0xe6, 0xe9);
+}
 
-  // 4. Wait for a PS/2 scancode byte (port 0x64 bit 0 == 1) and read port 0x60
+function emitKeyboard(b, emit, u32) {
+  // Wait for a PS/2 scancode byte (port 0x64 bit 0 == 1) and read port 0x60
   const L_ps2 = b.length;
   emit(0xe4, 0x64, 0xa8, 0x01, 0x74, (L_ps2 - (b.length + 6)) & 0xff);
   // in al, 0x60; mov bl, al
@@ -120,8 +182,6 @@ function assembleSyntheticGuest() {
   emit(0xe6, 0xe9);
   // Newline + CLI + HLT
   emit(0xb0, 0x0a, 0xe6, 0xe9, 0xfa, 0xf4);
-
-  return new Uint8Array(b);
 }
 
 function buildBaseHeader() {
@@ -167,7 +227,7 @@ function buildBaseHeader() {
   };
 }
 
-function buildSyntheticRam() {
+function buildSyntheticRam(displayTest) {
   const ram = new Uint8Array(RAM_SIZE);
   // 4-level identity page tables using 2 MiB pages covering 0..4 MiB
   writeU64(ram, 0x1000, 0x2003n);
@@ -175,7 +235,7 @@ function buildSyntheticRam() {
   writeU64(ram, 0x3000, 0x00000083n);
   writeU64(ram, 0x3008, 0x00200083n);
 
-  ram.set(assembleSyntheticGuest(), CODE_ADDR);
+  ram.set(assembleSyntheticGuest(displayTest), CODE_ADDR);
   const enc = new TextEncoder();
   ram.set(enc.encode('ECHO:'), DATA_ADDR);
   ram.set(enc.encode('KEY:'), DATA_ADDR + 8);
@@ -183,8 +243,10 @@ function buildSyntheticRam() {
   return ram;
 }
 
-export async function buildSyntheticGuestSnapshot({ pagedV2 = false } = {}) {
-  const ram = buildSyntheticRam();
+export async function buildSyntheticGuestSnapshot({ pagedV2 = false, displayTest = false } = {}) {
+  // The standalone monitor diagnostic always uses a self-contained v1 snapshot.
+  if (displayTest) pagedV2 = false;
+  const ram = buildSyntheticRam(displayTest);
   const header = buildBaseHeader();
   const zeros = new Uint8Array(SNAPSHOT_PAGE_SIZE);
   const pages = [];

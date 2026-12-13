@@ -26,26 +26,64 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { createInterface } from 'node:readline';
 import { statsOf, summarizeWindowStats } from './bench-stats.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const capDir = path.join(rootDir, 'captures');
 const tmpDir = path.join(rootDir, 'tmp');
-fs.mkdirSync(capDir, { recursive: true });
-fs.mkdirSync(tmpDir, { recursive: true });
 
-const argTagIdx = process.argv.indexOf('--tag');
-const TAG = argTagIdx >= 0 ? process.argv[argTagIdx + 1] : 'bench';
-const SKIP_MOBILE = process.argv.includes('--desktop-only');
-const SLOW_4G = process.argv.includes('--slow-4g');
-const RECORD_CLIPS = !process.argv.includes('--no-clips');
-const RUN_BRIDGE = process.argv.includes('--bridge');
-const EXTRA_QUERY_IDX = process.argv.indexOf('--query');
-const EXTRA_QUERY = EXTRA_QUERY_IDX >= 0 ? process.argv[EXTRA_QUERY_IDX + 1] : '';
+export function parseBenchArgs(args) {
+  const { values } = parseArgs({ args, options: {
+    tag: { type: 'string', default: 'bench' },
+    query: { type: 'string', multiple: true },
+    'desktop-only': { type: 'boolean' },
+    'slow-4g': { type: 'boolean' },
+    'no-clips': { type: 'boolean' },
+    bridge: { type: 'boolean' },
+  } });
+  // npm's bench:browser supplies a default tag; allow a later override.
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(values.tag)) throw new Error('Invalid --tag');
+  const query = values.query?.[0] ?? '';
+  if (values.query && (values.query.length !== 1 || !query || /[#:/\\]/.test(query))) {
+    throw new Error('Expected one --query parameter string');
+  }
+  const params = new URLSearchParams(query);
+  const allowed = {
+    wasm: ['off', 'interp', 'jit'], ram: ['128', '256', '512'],
+    paged: ['0', '1'], disk: ['full', 'chunked'],
+  };
+  if (query && !params.size) throw new Error('Empty --query');
+  for (const [key, value] of params) {
+    const valid = key === 'workerSlowdown'
+      ? /^\d+(?:\.\d+)?$/.test(value) && Number(value) >= 1 && Number(value) <= 16
+      : Object.hasOwn(allowed, key) && allowed[key].includes(value);
+    if (!valid || params.getAll(key).length !== 1) throw new Error('Invalid or duplicate --query parameter');
+  }
+  return {
+    tag: values.tag, params, desktopOnly: !!values['desktop-only'],
+    slow4g: !!values['slow-4g'], recordClips: !values['no-clips'], bridge: !!values.bridge,
+  };
+}
+
+function prepareDirectory(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error('Expected a non-symlink output directory');
+}
+
+export function writeArtifact(file, data) {
+  fs.writeFileSync(file, data, { flag: 'wx', mode: 0o600 });
+}
 
 function findChromeBin() {
-  if (process.env.CHROME_BIN && fs.existsSync(process.env.CHROME_BIN)) return process.env.CHROME_BIN;
+  if (process.env.CHROME_BIN) {
+    const bin = path.resolve(process.env.CHROME_BIN);
+    if (!fs.statSync(bin).isFile()) throw new Error('Invalid CHROME_BIN');
+    fs.accessSync(bin, fs.constants.X_OK);
+    return bin;
+  }
   const candidates = [
     '/usr/bin/google-chrome',
     '/usr/bin/google-chrome-stable',
@@ -56,12 +94,8 @@ function findChromeBin() {
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  throw new Error('Chrome/Chromium binary not found; set CHROME_BIN=/path/to/chrome');
+  throw new Error('Chrome/Chromium binary not found; set CHROME_BIN');
 }
-const CHROME_BIN = findChromeBin();
-const SERVER_PORT = 4188;
-const CDP_PORT = 9238;
-const BASE_URL = `http://127.0.0.1:${SERVER_PORT}/`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -144,7 +178,7 @@ class CdpClient {
 
   async screenshot(outPath) {
     const { data } = await this.send('Page.captureScreenshot', { format: 'png' });
-    fs.writeFileSync(outPath, Buffer.from(data, 'base64'));
+    writeArtifact(outPath, Buffer.from(data, 'base64'));
   }
 
   async sendKey(code, key, delayMs = 35) {
@@ -199,11 +233,13 @@ class CdpClient {
   }
 }
 
-async function getCdpWsUrl(port) {
+async function getCdpWsUrl(profDir) {
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
     try {
-      const resp = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const port = Number(fs.readFileSync(path.join(profDir, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid CDP port');
+      const resp = await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error' });
       const targets = await resp.json();
       const page = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
       if (page) return page.webSocketDebuggerUrl;
@@ -377,6 +413,9 @@ function summarizeStatsHistory(samples, probeSnap) {
 async function waitReady(cdp, timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (await cdp.evalJs('window.__longmodeDemo?.getMetrics()?.diagnostic === true')) {
+      throw new Error('Benchmark requires the local TempleOS assets, not the hardware check');
+    }
     const ready = await cdp.evalJs('Boolean(window.__longmodeDemo?.getMetrics()?.ready && window.__longmodeDemo?.getMetrics()?.framesReceived > 0)');
     if (ready) return;
     await sleep(100);
@@ -384,21 +423,38 @@ async function waitReady(cdp, timeoutMs = 60000) {
   throw new Error('Timed out waiting for ready + first frame');
 }
 
-async function buildUrl(cpuRate) {
-  const params = new URLSearchParams(EXTRA_QUERY);
+export function scenarioTarget(baseUrl, query, cpuRate) {
+  const params = new URLSearchParams(query);
   if (cpuRate > 1) params.set('workerSlowdown', String(cpuRate));
-  const qs = params.toString();
-  return qs ? `${BASE_URL}?${qs}` : BASE_URL;
+  const url = new URL(baseUrl);
+  url.search = params.toString();
+  return {
+    navUrl: url.href,
+    requestedWasmMode: params.get('wasm') ?? 'off',
+    workerSlowdown: Number(params.get('workerSlowdown') ?? 1),
+  };
 }
 
-async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, cpuRate, recordClips = false }) {
-  console.log(`\n================ BENCH SCENARIO [${TAG}]: ${name} ================`);
+export function checkEngine(requested, actual, stats) {
+  if (actual !== requested || (stats && stats.wasmMode !== requested)) {
+    throw new Error(`Requested wasm=${requested}, observed startup=${actual}, worker=${stats?.wasmMode ?? 'unknown'}; accelerated modes require LONGMODE_WASM=1`);
+  }
+  if (stats !== undefined && requested !== 'off') {
+    const count = stats?.wasmStats?.[requested === 'jit' ? 'jitInstr' : 'interpInstr'];
+    if (!Number.isSafeInteger(count) || count <= 0) throw new Error(`No execution evidence for wasm=${requested}`);
+  }
+}
+
+async function runScenario(cdp, chromePid, options, { name, width, height, dpr, mobile, cpuRate, recordClips = false }) {
+  const { tag, slow4g, params, baseUrl, runDir } = options;
+  const { navUrl, requestedWasmMode, workerSlowdown } = scenarioTarget(baseUrl, params, cpuRate);
+  console.log(`\n================ BENCH SCENARIO [${tag}]: ${name} ================`);
   cdp.consoleErrors.length = 0;
 
   await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: dpr, mobile });
   await cdp.send('Emulation.setCPUThrottlingRate', { rate: cpuRate });
   await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
-  if (SLOW_4G) {
+  if (slow4g) {
     // Controlled Slow 4G: 1.6 Mbps down, 750 Kbps up, 150 ms RTT
     await cdp.send('Network.emulateNetworkConditions', {
       offline: false,
@@ -417,11 +473,14 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
 
   // ---- COLD STARTUP THROUGH USABLE GUEST ----
   cdp.resetNetworkTotals();
-  const navUrl = await buildUrl(cpuRate);
   const tCold0 = performance.now();
-  await cdp.send('Page.navigate', { url: navUrl });
-  await waitReady(cdp, SLOW_4G ? 240000 : (cpuRate > 1 ? 120000 : 60000));
+  const navigation = await cdp.send('Page.navigate', { url: navUrl });
+  if (navigation.errorText) throw new Error('Benchmark navigation failed');
+  await waitReady(cdp, slow4g ? 240000 : (cpuRate > 1 ? 120000 : 60000));
   const firstPixelsWallMs = performance.now() - tCold0;
+  if (await cdp.evalJs('location.href') !== navUrl) throw new Error('Unexpected benchmark URL');
+  const wasmMode = await cdp.evalJs('window.__longmodeDemo.getMetrics().wasmMode');
+  checkEngine(requestedWasmMode, wasmMode);
 
   // Focus canvas and send a real probe keystroke to prove the guest is ACTUALLY USABLE
   await cdp.evalJs('document.getElementById("screen").focus()');
@@ -437,7 +496,7 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
   const coldStartupMetrics = await cdp.evalJs(`(() => {
     const m = window.__longmodeDemo.getMetrics();
     return {
-      ramProfile: m.ramProfile || '512',
+      ramProfile: m.ramProfile,
       ramSize: m.ramSize || 0,
       fetchSnapshotMs: Number(m.fetchSnapshotMs.toFixed(1)),
       fetchDiskMs: Number(m.fetchDiskMs.toFixed(1)),
@@ -448,7 +507,7 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
       diskManifestBytes: m.diskManifestBytes || 0,
       diskTransferBytes: m.diskTransferBytes,
       diskChunksFetched: m.diskChunksFetched || 0,
-      diskMode: m.diskMode || 'preload',
+      diskMode: m.diskMode,
     };
   })()`);
   const coldStartup = {
@@ -544,13 +603,13 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
     diskChunksFetched: dirDiskInfo.diskChunksFetched,
     diskBytesFetched: dirDiskInfo.diskTransferBytes,
   };
-  await cdp.screenshot(path.join(capDir, `${TAG}-${name}-dir.png`));
+  await cdp.screenshot(path.join(capDir, `${tag}-${name}-dir.png`));
   console.log('Dir; Enter->visible listing:', JSON.stringify(dirLatency));
 
   // ---- LIVE BROWSER 0xE9 BRIDGE + DISK CHUNKS/RESET + CONTROLS PROOF (DESKTOP WHEN --bridge) ----
   let bridgeProof = null;
   let browserControlsProof = null;
-  if (RUN_BRIDGE && name === 'desktop') {
+  if (options.bridge && name === 'desktop') {
     await cdp.evalJs('document.getElementById("btn-reset").click()');
     await sleep(600);
     await cdp.evalJs('document.getElementById("screen").focus()');
@@ -679,11 +738,8 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
 
     // Sustained gameplay window with repeatable steering + optional MP4 clip
     await cdp.evalJs('window.__longmodeDemo.getMetrics().statsHistory.length = 0; window.__probe.resetWindow();');
-    const recDir = path.join(tmpDir, `clip-${TAG}-${name}-${gameTag}`);
-    if (record) {
-      fs.rmSync(recDir, { recursive: true, force: true });
-      fs.mkdirSync(recDir, { recursive: true });
-    }
+    const recDir = path.join(runDir, gameTag);
+    if (record) fs.mkdirSync(recDir);
 
     const tPlay0 = performance.now();
     const steerKeys = ['ArrowUp', 'ArrowRight', 'ArrowLeft', 'Space'];
@@ -704,22 +760,29 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
     const gProbeSnap = await cdp.evalJs('window.__probe.snapshotWindow()');
     const gSummary = summarizeStatsHistory(gSamples, gProbeSnap);
     const rssGame = getProcessTreeRssMb(chromePid);
-    await cdp.screenshot(path.join(capDir, `${TAG}-${name}-${gameTag}.png`));
+    // latestStats survives a window reset. Require a fresh sample before using it.
+    const stats = gSamples.length ? await cdp.evalJs('window.__longmodeDemo.getMetrics().latestStats') : null;
+    checkEngine(requestedWasmMode, wasmMode, stats ?? null);
+    await cdp.screenshot(path.join(capDir, `${tag}-${name}-${gameTag}.png`));
 
     let clipPath = null;
     if (record && recIdx >= 10) {
-      clipPath = path.join(capDir, `${TAG}-${gameTag}.mp4`);
+      clipPath = `${tag}-${gameTag}.mp4`;
+      const stagedClip = path.join(recDir, 'clip.mp4');
       execFileSync('ffmpeg', [
-        '-y', '-framerate', '5',
+        '-n', '-framerate', '5',
         '-i', path.join(recDir, 'f-%03d.png'),
         '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '22',
-        clipPath,
+        stagedClip,
       ], { stdio: 'ignore' });
-      console.log(`Saved clip ${clipPath} (${fs.statSync(clipPath).size} bytes)`);
+      fs.copyFileSync(stagedClip, path.join(capDir, clipPath), fs.constants.COPYFILE_EXCL);
+      console.log(`Saved clip ${clipPath} (${fs.statSync(stagedClip).size} bytes)`);
     }
 
     const out = {
+      wasmMode: stats?.wasmMode ?? null,
+      wasmStats: stats?.wasmStats ?? null,
       startupToControllableMs: Number(startupToControllableMs.toFixed(1)),
       networkTransferBytesThroughGameStart: bytesThroughGameStart,
       inputToNextImageProxyNote: 'Proxy metric: time from CDP keyDown to next distinct canvas body image (not proven per-key motion).',
@@ -727,7 +790,7 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
       inputToNextImageProxyRafMs: statsOf(nextImageProxyRafLatencies),
       ...gSummary,
       chromeRssMb: rssGame,
-      clipPath,
+      clipPath: clipPath ? path.join('captures', clipPath) : null,
     };
     console.log(`3D Game ${gameTag} (${name}):`, JSON.stringify({
       mips: out.avgMips, guestFlushFps: out.avgGuestFlushFps,
@@ -757,6 +820,7 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
 
   // ---- REPEATED LOAD/RESET/DISPOSE MEMORY CYCLES (DESKTOP) ----
   let lifecycleCycles = null;
+  const workerErrors = await cdp.evalJs('window.__longmodeDemo.getMetrics().errors.slice()');
   if (name === 'desktop') {
     lifecycleCycles = [];
     for (let cycle = 1; cycle <= 2; cycle++) {
@@ -768,7 +832,8 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
       if (cycle === 1) {
         // Reload from disposed state to test repeated cycle!
         await cdp.evalJs('document.getElementById("btn-dispose").click()');
-        await waitReady(cdp, 60000);
+        await waitReady(cdp, slow4g ? 240000 : 60000);
+        checkEngine(requestedWasmMode, await cdp.evalJs('window.__longmodeDemo.getMetrics().wasmMode'));
         await sleep(800);
       }
       const afterReloadRss = cycle === 1 ? getProcessTreeRssMb(chromePid) : null;
@@ -777,10 +842,12 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
     console.log('Repeated dispose/reload cycles:', JSON.stringify(lifecycleCycles));
   }
 
-  const workerErrors = await cdp.evalJs('window.__longmodeDemo.getMetrics().errors');
+  if (lifecycleCycles) workerErrors.push(...await cdp.evalJs('window.__longmodeDemo.getMetrics().errors'));
   return {
     name,
-    viewport: { width, height, dpr, mobile, cpuThrottleRate: cpuRate, slow4g: SLOW_4G },
+    requestedWasmMode,
+    wasmMode,
+    viewport: { width, height, dpr, mobile, cpuThrottleRate: cpuRate, workerSlowdown, slow4g },
     coldStartup,
     warmReset,
     typingLatency,
@@ -798,84 +865,121 @@ async function runScenario(cdp, chromePid, { name, width, height, dpr, mobile, c
   };
 }
 
-const server = spawn('node', [path.join(rootDir, 'browser', 'server.mjs'), String(SERVER_PORT)], {
-  stdio: ['ignore', 'pipe', 'pipe'],
-});
-server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
-await sleep(700);
+async function serverUrl(server) {
+  const lines = createInterface({ input: server.stdout });
+  try {
+    for await (const line of lines) {
+      const match = /^longmode browser demo listening on (http:\/\/127\.0\.0\.1:\d{1,5}\/)$/.exec(line);
+      if (match) return match[1];
+    }
+    throw new Error('Benchmark server failed to start');
+  } finally {
+    lines.close();
+  }
+}
 
-const profDir = path.join(tmpDir, `chrome-bench-v2-${TAG}`);
-fs.rmSync(profDir, { recursive: true, force: true });
-fs.mkdirSync(profDir, { recursive: true });
+async function main() {
+  const options = parseBenchArgs(process.argv.slice(2));
+  const chromeBin = findChromeBin();
+  prepareDirectory(tmpDir);
+  prepareDirectory(capDir);
+  const outFile = path.join(tmpDir, `browser-bench-${options.tag}.json`);
+  if (fs.existsSync(outFile)) throw new Error('Scorecard already exists; choose a fresh --tag');
 
-const chrome = spawn(CHROME_BIN, [
-  '--headless=new',
-  `--remote-debugging-port=${CDP_PORT}`,
-  '--remote-debugging-address=127.0.0.1',
-  `--user-data-dir=${profDir}`,
-  '--no-first-run',
-  '--no-default-browser-check',
-  '--disable-background-timer-throttling',
-  'about:blank',
-], { stdio: ['ignore', 'pipe', 'pipe'] });
-
-let cdp = null;
-try {
-  const wsUrl = await getCdpWsUrl(CDP_PORT);
-  cdp = new CdpClient(wsUrl);
-  await cdp.connect();
-  await cdp.send('Page.enable');
-  await cdp.send('Runtime.enable');
-  await cdp.send('Log.enable');
-  await cdp.send('Network.enable');
-  await cdp.send('Performance.enable');
-
-  const baselineRssMb = getProcessTreeRssMb(chrome.pid);
-  const desktop = await runScenario(cdp, chrome.pid, {
-    name: 'desktop',
-    width: 1280,
-    height: 900,
-    dpr: 1,
-    mobile: false,
-    cpuRate: 1,
-    recordClips: RECORD_CLIPS,
+  // Only clean up a private directory created by this invocation, never a tag-derived path.
+  const runDir = fs.mkdtempSync(path.join(tmpDir, 'bench-'));
+  options.runDir = runDir;
+  const profDir = path.join(runDir, 'profile');
+  const server = spawn(process.execPath, [path.join(rootDir, 'browser', 'server.mjs'), '0'], {
+    env: { ...process.env, PORT: '0' },
+    stdio: ['ignore', 'pipe', 'inherit'],
   });
-
-  let mobile = null;
-  if (!SKIP_MOBILE) {
-    mobile = await runScenario(cdp, chrome.pid, {
-      name: 'mobile-448x997-4x',
-      width: 448,
-      height: 997,
-      dpr: 3,
-      mobile: true,
-      cpuRate: 4,
-      recordClips: false,
+  let chrome = null;
+  let cdp = null;
+  try {
+    options.baseUrl = await serverUrl(server);
+    chrome = spawn(chromeBin, [
+      '--headless=new',
+      '--remote-debugging-port=0',
+      '--remote-debugging-address=127.0.0.1',
+      `--user-data-dir=${profDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-background-timer-throttling',
+      'about:blank',
+    ], { stdio: 'ignore' });
+    await new Promise((resolve, reject) => {
+      chrome.once('error', reject);
+      chrome.once('spawn', resolve);
     });
-  }
+    const wsUrl = await getCdpWsUrl(profDir);
+    cdp = new CdpClient(wsUrl);
+    await cdp.connect();
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Log.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Performance.enable');
 
-  const out = {
-    tag: TAG,
-    measuredAt: new Date().toISOString(),
-    environment: 'Local macOS Apple Silicon host running headless Google Chrome. Mobile 448x997 DPR 3 is Chrome DevTools emulation + 25% Worker duty-cycle slowdown (Chromium CDP rejects throttling Dedicated Workers). Physical handset NOT measured.',
-    baselineChromeRssMb: baselineRssMb,
-    desktop,
-    mobileEmulated: mobile,
-  };
+    const baselineRssMb = getProcessTreeRssMb(chrome.pid);
+    const desktop = await runScenario(cdp, chrome.pid, options, {
+      name: 'desktop',
+      width: 1280,
+      height: 900,
+      dpr: 1,
+      mobile: false,
+      cpuRate: 1,
+      recordClips: options.recordClips,
+    });
 
-  const outFile = path.join(tmpDir, `browser-bench-${TAG}.json`);
-  fs.writeFileSync(outFile, JSON.stringify(out, null, 2) + '\n');
-  console.log(`\nSaved benchmark results to ${outFile}`);
+    let mobile = null;
+    if (!options.desktopOnly) {
+      mobile = await runScenario(cdp, chrome.pid, options, {
+        name: 'mobile-448x997-4x',
+        width: 448,
+        height: 997,
+        dpr: 3,
+        mobile: true,
+        cpuRate: 4,
+        recordClips: false,
+      });
+    }
 
-  if (desktop.cspAndConsoleErrors.length || desktop.workerErrors.length) {
-    throw new Error(`Desktop errors: ${JSON.stringify({ csp: desktop.cspAndConsoleErrors, worker: desktop.workerErrors })}`);
+    const out = {
+      tag: options.tag,
+      measuredAt: new Date().toISOString(),
+      environment: {
+        platform: process.platform,
+        arch: process.arch,
+        browser: (await cdp.send('Browser.getVersion')).product,
+        headless: true,
+        mobileEmulation: mobile ? 'CDP viewport and CPU emulation plus worker duty cycling; no physical handset measured' : null,
+      },
+      baselineChromeRssMb: baselineRssMb,
+      desktop,
+      mobileEmulated: mobile,
+    };
+
+    writeArtifact(outFile, JSON.stringify(out, null, 2) + '\n');
+    console.log(`\nSaved benchmark results to ${path.basename(outFile)}`);
+
+    if (desktop.cspAndConsoleErrors.length || desktop.workerErrors.length) {
+      throw new Error(`Desktop errors: ${JSON.stringify({ csp: desktop.cspAndConsoleErrors, worker: desktop.workerErrors })}`);
+    }
+    if (mobile && (mobile.cspAndConsoleErrors.length || mobile.workerErrors.length)) {
+      throw new Error(`Mobile errors: ${JSON.stringify({ csp: mobile.cspAndConsoleErrors, worker: mobile.workerErrors })}`);
+    }
+  } finally {
+    if (cdp) cdp.close();
+    chrome?.kill('SIGTERM');
+    server.kill('SIGTERM');
+    await sleep(400);
+    if (!chrome || chrome.exitCode !== null || chrome.signalCode !== null) {
+      fs.rmSync(runDir, { recursive: true, force: true });
+    }
   }
-  if (mobile && (mobile.cspAndConsoleErrors.length || mobile.workerErrors.length)) {
-    throw new Error(`Mobile errors: ${JSON.stringify({ csp: mobile.cspAndConsoleErrors, worker: mobile.workerErrors })}`);
-  }
-} finally {
-  if (cdp) cdp.close();
-  chrome.kill('SIGTERM');
-  server.kill('SIGTERM');
-  await sleep(400);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }

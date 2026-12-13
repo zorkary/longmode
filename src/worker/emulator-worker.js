@@ -1,7 +1,7 @@
 /**
- * Pure-JS ES Module Web Worker wrapping TempleMachine.
+ * ES Module Web Worker wrapping TempleMachine.
  *
- * Strict CSP compatible: no eval, no new Function, no WebAssembly, zero external deps.
+ * Strict JS by default. Optional Wasm compilation is confined to this worker.
  * Uses a bounded 2-buffer transferable RGBA frame pool so frame transfer is
  * zero-copy and never builds an unbounded queue.
  */
@@ -27,7 +27,7 @@ let workerGen = 1;
 let loopTimer = null;
 let yieldPending = false;
 let workerSlowdown = 1; // 1 = unthrottled; >1 = benchmark duty-cycle slowdown (e.g. 4 = 4x slower Worker CPU)
-let currentWasmMode = 'jit';
+let currentWasmMode = 'off';
 
 // Zero-delay macrotask yield channel avoids HTML5 setTimeout(0) 4ms clamping
 // while still yielding to self.onmessage between slices so pause/dispose/keys remain responsive.
@@ -370,7 +370,7 @@ self.onmessage = async (event) => {
         const reqSlowdown = Number(msg.workerSlowdown);
         workerSlowdown = Number.isFinite(reqSlowdown) && reqSlowdown >= 1 && reqSlowdown <= 16 ? reqSlowdown : 1;
         const reqWasm = msg.wasmMode;
-        currentWasmMode = (reqWasm === 'off' || reqWasm === 'interp' || reqWasm === 'jit') ? reqWasm : 'jit';
+        currentWasmMode = reqWasm === 'interp' || reqWasm === 'jit' ? reqWasm : 'off';
         if (framePool.length === 0) {
           framePool = [new ArrayBuffer(FRAME_BYTES), new ArrayBuffer(FRAME_BYTES)];
         }
@@ -429,7 +429,7 @@ self.onmessage = async (event) => {
             diskBackend = new ChunkedCowDisk({
               manifest: msg.diskManifest,
               baseUrl: msg.diskBaseUrl || '/snapshots/disk-chunks',
-              maxCacheBytes: msg.maxDiskCacheBytes || (8 * 1024 * 1024),
+              maxCacheBytes: msg.maxDiskCacheBytes || (16 * 1024 * 1024),
               readAhead: msg.diskReadAhead ?? 1,
             });
           } else if (msg.disk) {
@@ -442,8 +442,10 @@ self.onmessage = async (event) => {
           }
           lastPostedFrameVersion = -1;
           lastPostedGuestFlushes = -1;
+          currentWasmMode = localVm.wasmMode;
           self.postMessage({
             type: 'ready',
+            wasmMode: currentWasmMode,
             header: {
               guest: initInfo.header.guest,
               ramSize: initInfo.header.ramSize,
@@ -470,6 +472,8 @@ self.onmessage = async (event) => {
       case 'pause':
         if (disposed) break;
         stopLoop();
+        vm?.releaseAllKeys();
+        if (msg.finalFrame) maybeSendFrame(true);
         self.postMessage({ type: 'paused' });
         break;
 

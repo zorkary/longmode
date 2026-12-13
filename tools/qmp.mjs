@@ -9,41 +9,63 @@ export class QmpClient {
     this.buffer = '';
     this.waiters = [];
     this.events = [];
+    this._queued = [];
+    this.closed = false;
   }
 
   async connect(timeoutMs = 15000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        await this._connectOnce();
-        // Wait for QMP greeting
-        const greeting = await this._nextMessage();
-        if (!greeting.QMP) {
-          throw new Error(`Unexpected QMP greeting: ${JSON.stringify(greeting)}`);
+    const timeout = new Error('Timed out connecting to QMP socket');
+    const timer = setTimeout(() => this.close(timeout), timeoutMs);
+    try {
+      while (!this.closed) {
+        try {
+          await this._connectOnce();
+          break;
+        } catch (err) {
+          if (this.closed || !['ENOENT', 'ECONNREFUSED'].includes(err.code)) throw err;
+          await new Promise((r) => setTimeout(r, 100));
         }
-        await this.execute('qmp_capabilities');
-        return greeting;
-      } catch (err) {
-        if (this.socket) {
-          this.socket.destroy();
-          this.socket = null;
-        }
-        await new Promise((r) => setTimeout(r, 100));
       }
+      const greeting = await this._nextMessage();
+      if (!greeting.QMP) throw new Error('Unexpected QMP greeting');
+      await this.execute('qmp_capabilities');
+      return greeting;
+    } catch (err) {
+      this.close(err);
+      throw this.closed;
+    } finally {
+      clearTimeout(timer);
     }
-    throw new Error(`Timed out connecting to QMP socket ${this.socketPath}`);
   }
 
   _connectOnce() {
     return new Promise((resolve, reject) => {
       const sock = net.createConnection(this.socketPath);
+      this.socket = sock;
+      this.rejectConnect = reject;
+      let connected = false;
       sock.once('connect', () => {
-        this.socket = sock;
-        sock.on('data', (chunk) => this._onData(chunk));
-        sock.on('error', () => {});
+        if (sock !== this.socket) return;
+        this.rejectConnect = null;
+        connected = true;
+        sock.setEncoding('utf8');
+        sock.on('data', (chunk) => {
+          if (sock !== this.socket) return;
+          try { this._onData(chunk); } catch (err) { this.close(err); }
+        });
         resolve();
       });
-      sock.once('error', reject);
+      const fail = (err) => {
+        if (!connected) reject(err);
+        if (sock !== this.socket) return;
+        if (connected) this.close(err);
+        else {
+          this.rejectConnect = null;
+          this.socket = null;
+        }
+      };
+      sock.once('error', fail);
+      sock.once('close', () => fail(new Error('QMP socket closed')));
     });
   }
 
@@ -58,25 +80,28 @@ export class QmpClient {
       if (msg.event) {
         this.events.push(msg);
       } else if (this.waiters.length > 0) {
-        this.waiters.shift()(msg);
+        this.waiters.shift().resolve(msg);
       } else {
-        this._queued = this._queued || [];
         this._queued.push(msg);
       }
     }
   }
 
-  _nextMessage() {
-    if (this._queued && this._queued.length > 0) {
-      return Promise.resolve(this._queued.shift());
-    }
-    return new Promise((resolve) => this.waiters.push(resolve));
+  _nextMessage(timeoutMs = 30000) {
+    if (this.closed) return Promise.reject(this.closed);
+    if (this._queued.length) return Promise.resolve(this._queued.shift());
+    // Replies are ordered, not tagged. A late reply cannot safely be reused.
+    const timer = setTimeout(() => this.close(new Error('Timed out waiting for QMP reply')), timeoutMs);
+    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }))
+      .finally(() => clearTimeout(timer));
   }
 
   async execute(command, args) {
+    if (this.closed) throw this.closed;
+    if (!this.socket) throw new Error('QMP not connected');
     const payload = args ? { execute: command, arguments: args } : { execute: command };
     this.socket.write(JSON.stringify(payload) + '\n');
-    const resp = await this._nextMessage();
+    const resp = await this._nextMessage(command === 'pmemsave' ? 120000 : 30000);
     if (resp.error) {
       throw new Error(`QMP ${command} failed: ${JSON.stringify(resp.error)}`);
     }
@@ -136,7 +161,13 @@ export class QmpClient {
     return { width, height, rgba };
   }
 
-  close() {
+  close(err = new Error('QMP client closed')) {
+    if (this.closed) return;
+    this.closed = err;
+    this.rejectConnect?.(err);
+    this.rejectConnect = null;
+    for (const waiter of this.waiters.splice(0)) waiter.reject(err);
+    this._queued.length = 0;
     if (this.socket) {
       this.socket.destroy();
       this.socket = null;

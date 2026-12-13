@@ -17,7 +17,6 @@
 
 import { LAPIC_BASE, IOAPIC_BASE } from './devices/apic.js';
 import { HPET_BASE } from './devices/hpet.js';
-import { computeWasmLayout } from '../wasm/layout.js';
 
 export const DEFAULT_RAM_SIZE = 512 * 1024 * 1024; // 512 MiB
 export const PAGE_SIZE = 4096;
@@ -42,15 +41,17 @@ export class PageFaultError extends Error {
 }
 
 export class Memory {
-  constructor({ ramSize = DEFAULT_RAM_SIZE, vga = null, lapic = null, ioapic = null, hpet = null } = {}) {
+  constructor({ ramSize = DEFAULT_RAM_SIZE, vga = null, lapic = null, ioapic = null, hpet = null, accelerator = null } = {}) {
     this.ramSize = ramSize;
     this.ensurePage = null;
-    this.wasmLayout = computeWasmLayout(ramSize);
-    this.wasmMemory = new WebAssembly.Memory({
-      initial: this.wasmLayout.totalPages,
-      maximum: this.wasmLayout.totalPages,
-    });
-    const buf = this.wasmMemory.buffer;
+    this.accelerator = accelerator;
+    const shared = accelerator?.allocate(ramSize);
+    this.wasmLayout = shared?.layout ?? null;
+    this.wasmMemory = shared?.memory ?? null;
+    const buf = this.wasmMemory?.buffer ?? new ArrayBuffer(ramSize);
+    const table = (Type, key, count) => shared
+      ? new Type(buf, shared.layout[key], count)
+      : new Type(count);
     this.ramBuffer = buf;
     this.ram = new Uint8Array(buf, 0, ramSize);
     this.ram32 = IS_LITTLE_ENDIAN && (ramSize & 3) === 0 ? new Int32Array(buf, 0, ramSize >>> 2) : null;
@@ -71,7 +72,7 @@ export class Memory {
     this.tlbPhysLo = new Uint32Array(TLB_SIZE);
     this.tlbPhysHi = new Uint32Array(TLB_SIZE);
     this.tlbFlags = new Uint8Array(TLB_SIZE);
-    this.tlbFastI32 = new Int32Array(buf, this.wasmLayout.offTlbFast, TLB_SIZE * 4);
+    this.tlbFastI32 = table(Int32Array, 'offTlbFast', TLB_SIZE * 4);
     this.tlbTagLo.fill(-1);
     for (let i = 0; i < TLB_SIZE; i++) {
       this.tlbFastI32[i << 2] = 1; // bit 0 set -> cannot match any 4 KiB-aligned vAddr & ~4095
@@ -79,10 +80,10 @@ export class Memory {
     }
 
     // Per-4KiB physical page & 64-byte cache-line SMC tracking (shared with WebAssembly.Memory)
-    const numPages = this.wasmLayout.numPages;
-    this.codePages = new Uint8Array(buf, this.wasmLayout.offCodePages, numPages);
-    this.pageEpoch = new Uint32Array(buf, this.wasmLayout.offPageEpoch, numPages);
-    this.codeLines = new Uint8Array(buf, this.wasmLayout.offCodeLines, numPages * 8 + 4);
+    const numPages = Math.ceil(ramSize / PAGE_SIZE);
+    this.codePages = table(Uint8Array, 'offCodePages', numPages);
+    this.pageEpoch = table(Uint32Array, 'offPageEpoch', numPages);
+    this.codeLines = table(Uint8Array, 'offCodeLines', numPages * 8 + 4);
     this.pageEpoch.fill(1);
     this.mapEpoch = 1;
     this.smcHit = 0;
@@ -90,7 +91,7 @@ export class Memory {
     this.onMapChange = null;
 
     // Verified contiguous identity-mapped fast-RAM range above 0x200000 (0 if unverified or demand-paged)
-    this.identityRangeI32 = new Int32Array(buf, this.wasmLayout.offIdentityRange, 2);
+    this.identityRangeI32 = table(Int32Array, 'offIdentityRange', 2);
     this.identityEnd = 0;
     this.ptPages = new Set();
 

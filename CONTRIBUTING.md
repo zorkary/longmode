@@ -5,11 +5,10 @@ Thank you for your interest in contributing to `longmode`. Because this project 
 ## Non-Negotiable Engineering Rules
 
 1. **Clean-room implementation only.** Do not read, inspect, copy, translate, or adapt source code from QEMU, Bochs, v86, HEMU, or any other emulator. Consult only public architecture specifications (Intel SDM, AMD64 manuals, ATA/VGA/PIC/PIT/PS2/RTC datasheets) and black-box behavioral observations.
-2. **Pure JavaScript ES modules.**
-   - Zero WebAssembly (`.wasm` or inline Wasm bytes).
-   - Zero `eval()`, `new Function()`, dynamic code generation, or JIT compilation.
-   - Zero third-party runtime dependencies or external network calls.
-   - Must continue to run cleanly under the strict CSP defined in `browser/server.mjs`.
+2. **JavaScript first.** The default engine must boot without a WebAssembly API or any module in `src/wasm/`.
+   - No `eval()`, `new Function()`, generated JavaScript, external runtime dependencies or third-party requests.
+   - Keep Wasm compilation in the optional accelerator. Ship source, not precompiled binaries.
+   - Preserve the default CSP. Test both opt-in execution and fallback without Wasm.
 3. **Never fake guest execution.** Never add game-specific hacks, guest binary patches, silent opcode stubs, or fabricated return values. If an instruction or device register is not implemented, throw a structured diagnostic error rather than silently continuing.
 4. **No guest assets or private data in commits.** Never commit TempleOS ISOs, disk images, snapshots, RAM dumps, guest source files, screenshots of guest software, local absolute paths, or personal credentials.
 

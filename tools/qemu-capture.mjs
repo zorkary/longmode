@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import { once } from 'node:events';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -224,11 +226,26 @@ export async function waitForQuiescentPrompt(qmp, options = {}) {
   );
 }
 
+function ensureDirectory(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(dir).isDirectory()) throw new Error('Invalid output directory');
+}
+
+function checkFile(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Invalid capture file');
+  return Boolean(stat);
+}
+
+function checkSnapshotDir(dir) {
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error('Invalid snapshot directory');
+  return Boolean(stat);
+}
+
 function replaceDirectoryAtomically(stageDir, targetDir) {
-  const parent = path.dirname(targetDir);
-  fs.mkdirSync(parent, { recursive: true });
-  const backupDir = `${targetDir}.bak-${process.pid}-${Date.now()}`;
-  const hadExisting = fs.existsSync(targetDir);
+  const backupDir = `${stageDir}.bak`;
+  const hadExisting = checkSnapshotDir(targetDir);
   if (hadExisting) {
     fs.renameSync(targetDir, backupDir);
   }
@@ -261,6 +278,10 @@ export async function captureQuiescentSnapshot(qmp, opts) {
     log = () => {},
   } = opts;
 
+  if (!Number.isInteger(ramMb) || ramMb <= 0 || ramMb > 512) throw new Error('Invalid capture RAM size');
+  if (!/^(?:-\d+m)?$/.test(suffix) || rawSnapDir !== path.join(tmpDir, `raw-snapshot${suffix}`)) {
+    throw new Error('Invalid snapshot destination');
+  }
   // Fail closed BEFORE creating or modifying any snapshot artifact on disk.
   const quiescence = await waitForQuiescentPrompt(qmp, { ...quiescenceOptions, sleep });
   log(
@@ -268,12 +289,21 @@ export async function captureQuiescentSnapshot(qmp, opts) {
     `(attempts=${quiescence.attempts}, IRQ14=${quiescence.irq14}, HLT=1, pic0/pic1 idle).`
   );
 
-  const stageTag = `.staging-${process.pid}-${Date.now()}`;
-  const stageDir = path.join(tmpDir, `raw-snapshot${suffix}${stageTag}`);
+  const finalPng = path.join(capDir, `qemu-snapshot${suffix}.png`);
+  function checkOutputs() {
+    ensureDirectory(tmpDir);
+    ensureDirectory(capDir);
+    ensureDirectory(path.dirname(baseDiskPath));
+    checkSnapshotDir(rawSnapDir);
+    checkFile(baseDiskPath);
+    checkFile(finalPng);
+  }
+  checkOutputs();
+  const stageDir = fs.mkdtempSync(path.join(tmpDir, `raw-snapshot${suffix}.staging-`));
   const stagePpm = path.join(stageDir, `qemu-snapshot${suffix}.ppm`);
   const stagePng = path.join(stageDir, `qemu-snapshot${suffix}.png`);
-  const stageBaseDisk = useReadOnlyBase ? null : `${baseDiskPath}${stageTag}`;
-  fs.mkdirSync(stageDir, { recursive: true });
+  let diskStage;
+  let stageBaseDisk;
 
   try {
     // Capture reference screenshot at exact snapshot instant into staging dir.
@@ -314,9 +344,12 @@ export async function captureQuiescentSnapshot(qmp, opts) {
     await qmp.execute('pmemsave', { val: 0, size: ramSizeBytes, filename: stageRamPath });
     log(`RAM dump complete: ${fs.statSync(stageRamPath).size} bytes`);
 
-    if (!useReadOnlyBase && stageBaseDisk) {
-      fs.mkdirSync(path.dirname(baseDiskPath), { recursive: true });
-      fs.copyFileSync(diskPath, stageBaseDisk);
+    if (!useReadOnlyBase) {
+      checkFile(diskPath);
+      diskStage = fs.mkdtempSync(path.join(path.dirname(baseDiskPath), '.capture-'));
+      stageBaseDisk = path.join(diskStage, 'base.raw');
+      fs.copyFileSync(diskPath, stageBaseDisk, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(stageBaseDisk, 0o600);
       log(`Staged consistent base disk (${fs.statSync(stageBaseDisk).size} bytes)`);
     } else {
       log(`Preserved immutable base disk ${baseDiskPath} untouched (QEMU snapshot=on).`);
@@ -331,9 +364,9 @@ export async function captureQuiescentSnapshot(qmp, opts) {
     const regsAfter = await qmp.hmp('info registers -a');
     fs.writeFileSync(path.join(stageDir, 'registers-plus-2s.txt'), regsAfter, 'utf8');
 
-    // Commit all staged artifacts atomically now that capture completed cleanly.
-    fs.mkdirSync(capDir, { recursive: true });
-    const finalPng = path.join(capDir, `qemu-snapshot${suffix}.png`);
+    // Recheck destinations after the asynchronous capture, before the first rename.
+    checkOutputs();
+    fs.chmodSync(stagePng, 0o600);
     fs.renameSync(stagePng, finalPng);
     if (!useReadOnlyBase && stageBaseDisk) {
       fs.renameSync(stageBaseDisk, baseDiskPath);
@@ -346,39 +379,29 @@ export async function captureQuiescentSnapshot(qmp, opts) {
     if (fs.existsSync(stageDir)) {
       fs.rmSync(stageDir, { recursive: true, force: true });
     }
-    if (stageBaseDisk && fs.existsSync(stageBaseDisk)) {
-      fs.rmSync(stageBaseDisk, { force: true });
-    }
+    if (diskStage) fs.rmSync(diskStage, { recursive: true, force: true });
   }
 }
 
-async function runCli() {
-  const diskPath = path.join(rootDir, 'disks', 'templeos.raw');
-  const baseDiskPath = path.join(rootDir, 'disks', 'templeos-base.raw');
-  const tmpDir = path.join(rootDir, 'tmp');
-  const sockPath = path.join(tmpDir, 'capture-qmp.sock');
-  const capDir = path.join(rootDir, 'captures');
-  const mode = process.argv[2] || 'first-boot';
-  const ramArgIdx = process.argv.indexOf('--ram-mb');
-  const ramMb = ramArgIdx >= 0 ? Number(process.argv[ramArgIdx + 1]) : 512;
-  if (!Number.isInteger(ramMb) || ramMb < 64 || ramMb > 2048) {
-    throw new Error(`Invalid --ram-mb value: ${ramMb}`);
+export async function withCaptureSocket(run) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lm-'));
+  const sockPath = path.resolve(dir, 'qmp');
+  try {
+    if (Buffer.byteLength(sockPath) >= 104) throw new Error('QMP socket path too long');
+    return await run(sockPath);
+  } finally {
+    fs.rmSync(sockPath, { force: true });
+    fs.rmdirSync(dir);
   }
-  const suffix = ramMb === 512 ? '' : `-${ramMb}m`;
-  const rawSnapDir = path.join(tmpDir, `raw-snapshot${suffix}`);
-  fs.mkdirSync(tmpDir, { recursive: true });
+}
 
-  if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath);
-
-  // When capturing an alternate RAM size (e.g. 256 MiB), boot directly from the immutable
-  // templeos-base.raw with snapshot=on so the pinned base disk is never modified.
-  const useReadOnlyBase = ramMb !== 512 && fs.existsSync(baseDiskPath);
-  const driveFile = useReadOnlyBase ? baseDiskPath : diskPath;
+export function captureArgs(disk, useReadOnlyBase, sockPath, ramMb) {
+  const driveFile = disk.replaceAll(',', ',,');
   const driveOpts = useReadOnlyBase
     ? `file=${driveFile},format=raw,if=ide,index=0,media=disk,snapshot=on`
     : `file=${driveFile},format=raw,if=ide,index=0,media=disk,cache=writethrough`;
 
-  const args = [
+  return [
     '-machine', 'pc,vmport=off',
     '-accel', 'tcg',
     '-cpu', 'qemu64',
@@ -390,21 +413,80 @@ async function runCli() {
     '-rtc', 'base=2026-01-01T00:00:00,clock=vm',
     '-drive', driveOpts,
     '-boot', 'c',
-    '-qmp', `unix:${sockPath},server,nowait`,
+    '-qmp', `unix:${sockPath.replaceAll(',', ',,')},server,nowait`,
   ];
+}
 
-  console.log(`Launching isolated QEMU (${mode}):`, 'qemu-system-x86_64', args.join(' '));
-  const qemu = spawn('qemu-system-x86_64', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  qemu.stderr.on('data', (d) => process.stderr.write(`[qemu stderr] ${d}`));
+export async function runCli(argv, root = rootDir) {
+  const diskPath = path.join(root, 'disks', 'templeos.raw');
+  const baseDiskPath = path.join(root, 'disks', 'templeos-base.raw');
+  const tmpDir = path.join(root, 'tmp');
+  const capDir = path.join(root, 'captures');
+  const [mode = 'first-boot', flag, value] = argv;
+  if (!['first-boot', 'reference-dir', 'capture'].includes(mode) ||
+      (argv.length > 1 && (flag !== '--ram-mb' || argv.length !== 3))) {
+    throw new Error('Usage: qemu-capture.mjs [first-boot|reference-dir|capture] [--ram-mb MiB]');
+  }
+  const ramMb = flag ? Number(value) : 512;
+  if (!Number.isInteger(ramMb) || ramMb < 64 || ramMb > 512) {
+    throw new Error(`Invalid --ram-mb value: ${ramMb}`);
+  }
+  const suffix = ramMb === 512 ? '' : `-${ramMb}m`;
+  const rawSnapDir = path.join(tmpDir, `raw-snapshot${suffix}`);
+  ensureDirectory(tmpDir);
+  ensureDirectory(capDir);
+  if (!fs.lstatSync(path.dirname(diskPath)).isDirectory()) throw new Error('Invalid disk directory');
+  if (mode === 'capture') {
+    checkSnapshotDir(rawSnapDir);
+    checkFile(path.join(capDir, `qemu-snapshot${suffix}.png`));
+  }
+
+  // When capturing an alternate RAM size (e.g. 256 MiB), boot directly from the immutable
+  // templeos-base.raw with snapshot=on so the pinned base disk is never modified.
+  const useReadOnlyBase = checkFile(baseDiskPath) && ramMb !== 512;
+  if (!useReadOnlyBase && !checkFile(diskPath)) throw new Error('Missing installed disk');
+
+  async function launch(sockPath) {
+    const args = captureArgs(useReadOnlyBase ? baseDiskPath : diskPath, useReadOnlyBase, sockPath, ramMb);
+    const qmp = new QmpClient(sockPath);
+    const qemu = spawn('qemu-system-x86_64', args, { stdio: ['ignore', 'ignore', 'inherit'] });
+    qemu.once('error', (err) => qmp.close(err));
+    qemu.once('exit', () => {
+      // A successful quit reply may still be buffered on the socket.
+      if (!qmp.socket) qmp.close(new Error('QEMU exited'));
+    });
+    try {
+      await capture(qmp);
+      if (qemu.exitCode === null && qemu.signalCode === null) {
+        await once(qemu, 'exit', { signal: AbortSignal.timeout(5000) });
+      }
+      if (qemu.exitCode !== 0) throw new Error('Unexpected QEMU exit');
+    } finally {
+      qmp.close();
+      if (qemu.pid && qemu.exitCode === null && qemu.signalCode === null) {
+        qemu.kill('SIGKILL');
+        await once(qemu, 'exit', { signal: AbortSignal.timeout(5000) });
+      }
+    }
+  }
 
   async function snap(qmp, pngName) {
-    fs.mkdirSync(capDir, { recursive: true });
-    const ppm = path.join(tmpDir, `${pngName}.ppm`);
+    ensureDirectory(capDir);
     const png = path.join(capDir, `${pngName}.png`);
-    const res = await qmp.screendumpPng(ppm, png);
-    if (fs.existsSync(ppm)) fs.unlinkSync(ppm);
-    console.log(`Captured ${png} (${res.width}x${res.height})`);
-    return res;
+    checkFile(png);
+    const stage = fs.mkdtempSync(path.join(capDir, '.capture-'));
+    try {
+      const staged = path.join(stage, 'screen.png');
+      const res = await qmp.screendumpPng(path.join(stage, 'screen.ppm'), staged);
+      ensureDirectory(capDir);
+      checkFile(png);
+      fs.chmodSync(staged, 0o600);
+      fs.renameSync(staged, png);
+      console.log(`Captured ${png} (${res.width}x${res.height})`);
+      return res;
+    } finally {
+      fs.rmSync(stage, { recursive: true, force: true });
+    }
   }
 
   async function bootToCleanPrompt(qmp) {
@@ -415,9 +497,7 @@ async function runCli() {
     await defaultSleep(2500); // Allow Tour dismissal before checking disk quiescence
   }
 
-  let qmp = null;
-  try {
-    qmp = new QmpClient(sockPath);
+  async function capture(qmp) {
     await qmp.connect();
     console.log('Connected to QMP.');
 
@@ -429,14 +509,12 @@ async function runCli() {
       await qmp.sendKey(['n']);
       await defaultSleep(3000);
       await snap(qmp, 'qemu-hdd-boot-02');
-      await qmp.execute('quit');
     } else if (mode === 'reference-dir') {
       await bootToCleanPrompt(qmp);
       await snap(qmp, 'qemu-boot');
       await qmp.typeString('Dir;\n', 90);
       await defaultSleep(2500);
       await snap(qmp, 'qemu-dir');
-      await qmp.execute('quit');
     } else if (mode === 'capture') {
       await bootToCleanPrompt(qmp);
       await captureQuiescentSnapshot(qmp, {
@@ -450,23 +528,15 @@ async function runCli() {
         useReadOnlyBase,
         log: (msg) => console.log(msg),
       });
-      await qmp.execute('quit');
-    } else {
-      throw new Error(`Unknown capture mode: ${mode}`);
     }
-  } finally {
-    if (qmp) {
-      try { qmp.close(); } catch {}
-    }
-    await defaultSleep(500);
-    if (!qemu.killed) qemu.kill('SIGTERM');
-    if (fs.existsSync(sockPath)) fs.unlinkSync(sockPath);
+    await qmp.execute('quit');
   }
+  return withCaptureSocket(launch);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  runCli().catch((err) => {
+  runCli(process.argv.slice(2)).catch((err) => {
     console.error(err?.stack || String(err));
     process.exit(1);
   });

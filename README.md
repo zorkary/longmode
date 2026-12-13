@@ -1,98 +1,99 @@
 # longmode
 
-A clean-room, pure-JavaScript x86-64 long-mode emulator designed to run an authentic, unmodified installation of **TempleOS V5.03** inside a browser Web Worker from a user-supplied post-boot snapshot.
+Run a post-boot TempleOS V5.03 machine in a browser worker. The default engine
+is JavaScript. An optional WebAssembly backend compiles hot blocks of x86-64
+instructions inside the worker. No third-party packages are needed at runtime.
 
-## Design Constraints
+This is an emulator, not a browser port of the guest applications. It restores
+the kernel, compiler and desktop from a snapshot you build locally. It does
+not boot a BIOS, emulate a general-purpose PC or supply an operating system.
 
-- **Pure JavaScript ES modules** (`src/core/`, `src/worker/`).
-- **Zero WebAssembly**, zero `eval()`, zero `new Function()`, zero dynamic code generation or JIT compilation.
-- **Zero third-party runtime dependencies** and zero external runtime services.
-- **Strict Content Security Policy compatible** (`script-src 'self'; worker-src 'self'`, no `unsafe-eval`, no `wasm-unsafe-eval`, no inline scripts).
-- **Clean-room implementation**: authored from Intel/AMD manuals and hardware datasheets; no code copied or adapted from QEMU, Bochs, v86, or other emulators.
-- **No faked guest behavior**: unsupported instructions or I/O ports halt loudly with structured register, RIP, opcode-byte, and trace diagnostics.
+## Try it without a disk
 
-This repository is **source-only**. It does not include any TempleOS ISO, disk image, snapshot, RAM dump, or guest binary.
+Use Node.js 24 LTS and npm. From the repository root:
 
-## Quick Start (No Guest Assets Required)
-
-Requires **Node.js 20+**. All 68 asset-free unit, block-chain collision, SMC invalidation, loop-batching parity, lifecycle race, differential fuzz, x87, VGA register/flush, device, TOSNAP v1/v2 streaming snapshot, pager, bridge-hardening, benchmark-stats, QEMU quiescence, and chunked-disk tests run offline with zero guest images:
-
-```bash
+```sh
 npm test
-```
-
-Run the standalone asset-free x86-64 long-mode example (assembles a synthetic 64-bit guest in memory with 4-level paging, VGA Mode 12h planar drawing, PS/2 scancode input, two-way `0xE9` bridge challenge-response, and both TOSNAP v1 and v2 demand-paged RAM restoration):
-
-```bash
 npm run example
-```
-
-## Running TempleOS V5.03 From a User-Supplied Image
-
-To run the real guest operating system locally, you supply an authentic TempleOS V5.03 ISO and build a reproducible snapshot with an isolated local QEMU instance (requires `qemu-system-x86_64` and `qemu-img`):
-
-### 1. Place and verify an authentic ISO
-
-Save `TempleOS.ISO` (V5.03, 2017-12-15 release, 17,350,656 bytes) at `images/TempleOS.ISO`, then verify its checksums without mounting it:
-
-```bash
-npm run verify:iso
-```
-
-### 2. Install onto a compact raw disk in isolated QEMU
-
-Boots the ISO in a network-isolated TCG VM (`-nic none -smp 1 -m 512`) and creates a 128 MiB raw IDE disk at `disks/templeos.raw`. Running this command again replaces that file. Back up any disk you want to keep first.
-
-```bash
-npm run qemu:install
-```
-
-### 3. Capture a post-boot snapshot and pack demand-loaded disk chunks
-
-Capture the default **256 MiB** snapshot (`snapshots/templeos-v503-256m.tosnap.gz`, ~9.8 MiB gzip, ~133 MiB free guest RAM) and split the immutable base disk into SHA-256-verified 128 KiB gzip chunks (`snapshots/disk-chunks/`):
-
-```bash
-npm run qemu:capture:512m   # creates disks/templeos-base.raw + 512 MiB reference snapshot raw files
-npm run pack:snapshot:512m  # packs snapshots/templeos-v503.tosnap.gz (512 MiB reference)
-npm run qemu:capture:256m   # captures fresh 256 MiB guest read-only (snapshot=on)
-npm run pack:snapshot:256m  # packs snapshots/templeos-v503-256m.tosnap.gz (default browser profile)
-npm run pack:chunks         # packs 128 KiB SHA-256-verified chunks in snapshots/disk-chunks/
-```
-
-### 4. Verify headlessly or launch the strict-CSP browser demo
-
-Commands below require the local guest snapshot and disk built in Step 3:
-
-```bash
-# Headless execution + PNG capture
-npm run run:headless
-
-# Automated 2x clean-restore interactive proof (Dir;, disk read/write CoW, mouse, 0xE9 bridge, reset)
-npm run verify:guest
-
-# Local strict-CSP browser demo on http://127.0.0.1:4186/
 npm run serve
-
-# Strict-CSP Chrome benchmark (add -- --desktop-only --no-clips to skip mobile emulation / ffmpeg clips)
-npm run bench:browser
 ```
 
-Browser URL query parameters for testing:
-- `?ram=256` (default), `?ram=128`, or `?ram=512` (selects local snapshot profile if captured).
-- `?disk=chunked` (default, demand-loaded 128 KiB verified chunks) or `?disk=full` (preloads full gzipped disk).
-- Offline local use: `window.__longmodeDemo.loadLocalBuffers(snapshotArrayBuffer, diskArrayBuffer)` boots directly from local `ArrayBuffer`s without fetching server disk chunks (works with both TempleOS snapshots and synthetic snapshots from `examples/synthetic-guest.mjs`).
+The example assembles and runs a small 64-bit program. It draws a VGA scanline,
+checks a fresh host challenge over port `0xE9`, reads a keyboard scancode and
+halts. You should see 640 lit pixels and both the keyboard and challenge checks
+pass. The second run restores a page on demand. No ISO, QEMU or network needed.
+With no guest assets, [the local page](http://127.0.0.1:4186/) runs a separate
+VGA test pattern inside the worker, checks its keyboard and bridge response,
+then stops. This is not TempleOS. Stop the server before preparing real assets.
 
-### Deployment Notes and Known Limits
+## Run TempleOS
 
-- **Portable mode (no COOP/COEP required):** The standalone browser demo serves full TOSNAP v1 snapshots (~9.8 MiB gzip for 256 MiB RAM, ~50 s cold on 1.6 Mbps Slow 4G) without requiring cross-origin isolation headers.
-- **Optional demand-paged RAM (TOSNAP v2):** Embedding hosts that can serve `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` can supply a `SharedArrayBuffer` `pageChannel` via `src/core/snapshot-pages.js` to split snapshots into a smaller boot working set plus SHA-256-verified 128 KiB cold RAM groups. Older v1-only readers reject TOSNAP v2 snapshots cleanly.
-- **CPU, memory, games, and browser coverage:** Active unsuspended idle uses ~53.5-55.3% of one worker core (~63.8-79.9% renderer) at full 1.00x real-time 30 Hz shell refresh (~0.1% paused); unmodified 3D games run at ~1.04-1.48 guest flush FPS (~1.09-2.26 sustained distinct FPS over 10 s windows, ~50-51 MIPS) due to single-core software rasterization; Safari/WebKit, Firefox, and physical mobile handsets remain untested. See [BENCHMARKS.md](./BENCHMARKS.md) and [COMPATIBILITY.md](./COMPATIBILITY.md) for measured data.
+Use a fresh, private checkout on macOS or Linux. Install `qemu-system-x86_64`
+and `qemu-img` separately. Allow several GiB of local space for intermediate
+files. Bring your own original TempleOS V5.03 ISO (2017-12-15, 17,350,656 bytes).
+Put it at `images/TempleOS.ISO` without mounting it. Do not commit it.
 
-## Documentation
+```sh
+npm run verify:iso
+npm run qemu:install
+npm run qemu:capture:512m
+npm run pack:snapshot:512m
+npm run qemu:capture:256m
+npm run pack:snapshot:256m
+npm run pack:chunks
+npm run pack:paged:256m
+npm run verify:guest
+npm run serve
+```
 
-- [ARCHITECTURE.md](./ARCHITECTURE.md): Engine architecture, data-only basic-block cache, guarded loop batchers, SMC invalidation, TOSNAP v1/v2 paging, demand-loaded chunked ATA disk, and Web Worker API.
-- [COMPATIBILITY.md](./COMPATIBILITY.md): Supported, partial, missing, and untested capability matrix across CPU, x87, devices, guest programs, and browsers.
-- [BENCHMARKS.md](./BENCHMARKS.md): Reproducible benchmark methodology, measured shell and unmodified 3D game results, Slow 4G transfer data, active idle CPU, and memory lifecycle measurements.
-- [CONTRIBUTING.md](./CONTRIBUTING.md): Clean-room engineering standards and verification requirements.
-- [SECURITY.md](./SECURITY.md): CSP policy, untrusted `0xE9` bridge and Worker traffic bounds, CoW disk isolation, and SHA-256 asset verification.
-- [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md): Provenance and license scope boundaries.
+Open [the local desktop](http://127.0.0.1:4186/), focus the display and type
+`Dir;` followed by Enter. The local demo uses port 4186 unless you set
+`PORT`. A phone-sized browser has a touch keyboard, pointer and zoom controls.
+The server listens only on loopback, not on your LAN.
+
+- Install checks the ISO and refuses to overwrite `disks/templeos.raw` by
+  default. To deliberately reinstall, back up your disk first and run
+  `npm run qemu:install -- --replace`. The new image is staged separately.
+- Capture the 512 MiB reference first. The smaller profile reuses the base
+  disk. Rebuild the packs together if you replace the disk. Restart the
+  server after changing assets.
+- The final paging step is optional. A complete 256 MiB v2 pack loads a small
+  working set and fetches verified RAM groups as needed. The standard v1
+  snapshot is the fallback. Disk writes live in memory; reset or close loses them.
+- Use `npm run run:headless` for a local frame capture. Treat snapshots, captures
+  and logs like private machine state. Never upload them with a public bug report.
+
+## Choose an engine
+
+| Mode | Server | Browser |
+| --- | --- | --- |
+| JavaScript (default) | `npm run serve` | [Open](http://127.0.0.1:4186/) |
+| Experimental WebAssembly JIT | `LONGMODE_WASM=1 npm run serve` | [Open JIT](http://127.0.0.1:4186/?wasm=jit) |
+| Experimental Wasm interpreter | Same opt-in server | [Open interpreter](http://127.0.0.1:4186/?wasm=interp) |
+
+Stop the previous server before switching configurations. Both the server
+and the request must opt in. A normal page stays in JS on either server.
+Only the opt-in worker response allows Wasm compilation. The running status
+reports the effective engine, including fallback. See [Security](SECURITY.md).
+
+Other options: `?paged=0` forces v1; `?ram=512` selects the reference snapshot;
+`?disk=full` preloads the complete disk. Combine options with `&`.
+You can also load trusted local buffers using
+`window.__longmodeDemo.loadLocalBuffers(snapshotArrayBuffer, diskArrayBuffer)`.
+
+## What to expect
+
+This is a single-core research emulator. The shell is the primary workload.
+Games can be slow or stop in the guest. A 30 Hz desktop refresh is not a 30 FPS
+game. Physical phones are not yet verified. The default sound output is muted.
+See [Compatibility](COMPATIBILITY.md) and [Benchmarks](BENCHMARKS.md) for evidence
+and limits. For a local desktop benchmark with Chrome or Chromium installed:
+
+```sh
+npm run bench:browser -- --desktop-only --no-clips
+```
+
+Use a fresh `--tag` each time. FFmpeg is required only for clip recording.
+
+[Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) ·
+[Provenance](THIRD_PARTY_NOTICES.md) · [MIT license](LICENSE)

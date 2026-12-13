@@ -1,6 +1,74 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { checkEngine, parseBenchArgs, scenarioTarget, writeArtifact } from '../tools/bench-browser.mjs';
 import { summarizeWindowStats } from '../tools/bench-stats.mjs';
+
+test('browser benchmark preserves npm flags and keeps the scenario origin and slowdown explicit', () => {
+  const options = parseBenchArgs([
+    '--tag', 'local', '--bridge', '--tag', 'rc.1', '--desktop-only', '--no-clips', '--slow-4g',
+    '--query', '?wasm=jit&ram=256&disk=chunked&paged=1&workerSlowdown=2.5',
+  ]);
+  assert.equal(options.tag, 'rc.1');
+  assert.equal(options.bridge, true);
+  assert.equal(options.desktopOnly, true);
+  assert.equal(options.recordClips, false);
+  assert.equal(options.slow4g, true);
+  const base = 'http://127.0.0.1:12345/';
+  const mobile = scenarioTarget(base, options.params, 4);
+  const desktop = scenarioTarget(base, options.params, 1);
+  assert.equal(desktop.requestedWasmMode, 'jit');
+  assert.equal(desktop.workerSlowdown, 2.5);
+  assert.equal(mobile.workerSlowdown, 4);
+  for (const target of [desktop, mobile]) {
+    const url = new URL(target.navUrl);
+    assert.equal(url.origin, new URL(base).origin);
+    assert.equal(url.pathname, '/');
+    assert.deepEqual(url.searchParams.getAll('workerSlowdown'), [String(target.workerSlowdown)]);
+  }
+  assert.deepEqual(scenarioTarget(base, parseBenchArgs([]).params, 1), {
+    navUrl: base, requestedWasmMode: 'off', workerSlowdown: 1,
+  });
+});
+
+test('browser benchmark rejects unsafe tags, ambiguous flags and non-demo queries', () => {
+  for (const tag of ['', '.', '..', '../abc', 'a/b', 'a\\b', 'x'.repeat(65)]) {
+    assert.throws(() => parseBenchArgs(['--tag', tag]), /--tag/);
+  }
+  for (const query of [
+    '', '//other.invalid', 'https://other.invalid/', 'wasm=jit#fragment', 'wasm=jit&wasm=off',
+    'disk=%2F%2Fother.invalid', 'wasm=auto', 'workerSlowdown=0', 'workerSlowdown=17', 'workerSlowdown=NaN',
+  ]) {
+    assert.throws(() => parseBenchArgs(['--query', query]), /--query/);
+  }
+  for (const args of [['--tag'], ['--query'], ['--typo'], ['--query=wasm=jit', '--query=wasm=off']]) {
+    assert.throws(() => parseBenchArgs(args));
+  }
+});
+
+test('browser engine selection requires both matching mode and accelerated execution', () => {
+  checkEngine('off', 'off', null);
+  checkEngine('interp', 'interp', { wasmMode: 'interp', wasmStats: { interpInstr: 42 } });
+  checkEngine('jit', 'jit', { wasmMode: 'jit', wasmStats: { jitInstr: 42 } });
+  for (const mode of ['off', 'interp', undefined]) {
+    assert.throws(() => checkEngine('jit', mode), /Requested wasm=jit/);
+    assert.throws(() => checkEngine('jit', 'jit', { wasmMode: mode }), /Requested wasm=jit/);
+  }
+  for (const stats of [null, { wasmMode: 'jit' }, { wasmMode: 'jit', wasmStats: { jitInstr: 0, interpInstr: 42 } }]) {
+    assert.throws(() => checkEngine('jit', 'jit', stats), /No execution evidence/);
+  }
+});
+
+test('benchmark artifacts never replace existing files', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'sample.json');
+  writeArtifact(file, 'original');
+  assert.throws(() => writeArtifact(file, 'replacement'), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+});
 
 test('summarizeWindowStats computes honest sustained distinct FPS over full wall window and exposes boundary stalls', () => {
   // 10-second window [1000, 11000] with 20 distinct changes bunched inside a 4.3s span [2000, 6300]

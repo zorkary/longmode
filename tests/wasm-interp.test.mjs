@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Memory } from '../src/core/memory.js';
+import { accelerator } from '../src/wasm/accelerator.js';
 import { Cpu } from '../src/core/cpu/cpu.js';
 import { DualPic } from '../src/core/devices/pic.js';
 import { IoBus } from '../src/core/devices/io-bus.js';
 
 function makePair(codeBytes, initRegs = {}) {
   const makeOne = (wasmMode) => {
-    const mem = new Memory({ ramSize: 2 * 1024 * 1024 });
+    const mem = new Memory({ ramSize: 2 * 1024 * 1024, accelerator: wasmMode === 'off' ? null : accelerator });
     mem.pagingEnabled = false;
     const pic = new DualPic();
     const io = new IoBus({});

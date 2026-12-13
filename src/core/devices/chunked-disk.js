@@ -19,6 +19,61 @@
 import { maybeGunzip } from '../snapshot.js';
 
 const SECTOR_SIZE = 512;
+const MAX_CHUNK_BYTES = 128 * 1024; // v1 packer size
+const MAX_CHUNKS = 10000; // c0000 through c9999
+
+function validateManifest(manifest) {
+  const { chunkSize, chunkCount, sectorCount, chunks } = manifest;
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < SECTOR_SIZE ||
+      chunkSize > MAX_CHUNK_BYTES || chunkSize % SECTOR_SIZE !== 0) {
+    throw new Error(`Invalid manifest chunkSize: ${chunkSize}`);
+  }
+  if (!Number.isSafeInteger(chunkCount) || chunkCount < 1 || chunkCount > MAX_CHUNKS ||
+      chunkCount !== chunks.length || !Number.isSafeInteger(sectorCount) ||
+      sectorCount !== chunkCount * (chunkSize / SECTOR_SIZE)) {
+    throw new Error('Invalid manifest chunkCount or sectorCount');
+  }
+  let zeroCount = 0;
+  let totalGzipBytes = 0;
+  for (let i = 0; i < chunkCount; i++) {
+    const meta = chunks[i];
+    if (!meta || meta.index !== i || typeof meta.zero !== 'boolean' ||
+        (meta.rawBytes !== undefined && meta.rawBytes !== chunkSize)) {
+      throw new Error(`Invalid manifest chunk at index ${i}`);
+    }
+    if (meta.zero) {
+      if (meta.file !== undefined || meta.sha256 !== undefined || meta.gzipBytes !== undefined) {
+        throw new Error(`Conflicting zero chunk metadata at index ${i}`);
+      }
+      zeroCount++;
+      continue;
+    }
+    if (meta.file !== `c${String(i).padStart(4, '0')}.bin.gz` ||
+        typeof meta.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(meta.sha256)) {
+      throw new Error(`Invalid manifest filename or SHA-256 at index ${i}`);
+    }
+    // Allow gzip overhead on incompressible chunks, including small fixtures.
+    if (meta.gzipBytes !== undefined || manifest.totalGzipBytes !== undefined) {
+      if (!Number.isSafeInteger(meta.gzipBytes) || meta.gzipBytes < 18 || meta.gzipBytes > chunkSize * 2) {
+        throw new Error(`Invalid manifest gzipBytes at index ${i}`);
+      }
+      totalGzipBytes += meta.gzipBytes;
+    }
+  }
+  const expected = {
+    sectorSize: SECTOR_SIZE,
+    sectorsPerChunk: chunkSize / SECTOR_SIZE,
+    rawBytes: chunkSize * chunkCount,
+    zeroChunkCount: zeroCount,
+    nonzeroChunkCount: chunkCount - zeroCount,
+    totalGzipBytes,
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    if (manifest[key] !== undefined && manifest[key] !== value) {
+      throw new Error(`Inconsistent manifest ${key}`);
+    }
+  }
+}
 
 async function sha256Hex(bytes) {
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
@@ -37,6 +92,33 @@ export class ChunkIntegrityError extends Error {
     this.chunkIndex = chunkIndex;
     this.expectedSha256 = expectedSha256;
     this.actualSha256 = actualSha256;
+  }
+}
+
+async function readChunkResponse(resp, meta, chunkSize) {
+  const reader = resp.body?.getReader();
+  if (!reader) throw new ChunkIntegrityError('Missing chunk body', { chunkIndex: meta.index });
+  const limit = meta.gzipBytes ?? chunkSize * 2;
+  const overflow = () => new ChunkIntegrityError(
+    `Chunk ${meta.index} size exceeds limit (${limit} bytes)`, { chunkIndex: meta.index },
+  );
+  try {
+    const length = resp.headers?.get('content-length');
+    if (length != null && (!/^\d+$/.test(length) || Number(length) > limit)) throw overflow();
+    const bytes = new Uint8Array(limit);
+    let offset = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return bytes.subarray(0, offset);
+      if (value.byteLength > limit - offset) throw overflow();
+      bytes.set(value, offset);
+      offset += value.byteLength;
+    }
+  } catch (err) {
+    reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -63,16 +145,14 @@ export class ChunkedCowDisk {
     if (!manifest || manifest.formatVersion !== 1 || !Array.isArray(manifest.chunks)) {
       throw new Error('ChunkedCowDisk requires a valid formatVersion 1 chunk manifest');
     }
-    if (!Number.isInteger(manifest.chunkSize) || manifest.chunkSize < SECTOR_SIZE || manifest.chunkSize % SECTOR_SIZE !== 0) {
-      throw new Error(`Invalid manifest chunkSize: ${manifest.chunkSize}`);
-    }
+    validateManifest(manifest);
 
     this.manifest = manifest;
     this.chunkSize = manifest.chunkSize;
     this.sectorsPerChunk = this.chunkSize / SECTOR_SIZE;
     this.sectorCount = manifest.sectorCount;
     this.chunkCount = manifest.chunkCount;
-    this.chunksMeta = manifest.chunks;
+    this.chunksMeta = manifest.chunks.map((meta) => Object.freeze({ ...meta }));
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.maxCacheChunks = Math.max(2, Math.floor(maxCacheBytes / this.chunkSize));
     this.maxRetries = Math.max(0, maxRetries | 0);
@@ -80,15 +160,12 @@ export class ChunkedCowDisk {
     this.readAhead = Math.max(0, Math.min(4, readAhead | 0));
 
     this._fetchChunkFn = fetchChunk || (async (meta, signal) => {
-      // Strictly validate pinned chunk filename pattern before requesting
-      if (!/^c\d{4}\.bin\.gz$/.test(meta.file)) {
-        throw new Error(`Refusing unpinned chunk filename: ${meta.file}`);
-      }
       const resp = await fetch(`${this.baseUrl}/${meta.file}`, { signal, credentials: 'omit', mode: 'same-origin', redirect: 'error' });
       if (!resp.ok) {
+        resp.body?.cancel().catch(() => {});
         throw new Error(`HTTP ${resp.status} fetching disk chunk ${meta.file}`);
       }
-      return new Uint8Array(await resp.arrayBuffer());
+      return readChunkResponse(resp, meta, this.chunkSize);
     });
 
     // CoW sector overlay: Map<lba, Uint8Array(512)>
@@ -136,7 +213,7 @@ export class ChunkedCowDisk {
    * - 'pending': base chunk is not yet in LRU cache; caller must await ensureChunk(chunkIndexForLba(lba))
    */
   readSector(lba, outBuf) {
-    if (lba < 0 || lba >= this.sectorCount) return false;
+    if (!Number.isSafeInteger(lba) || lba < 0 || lba >= this.sectorCount) return false;
 
     // CoW overlay always takes priority over cached or uncached base chunks!
     const dirty = this.overlay.get(lba);
@@ -181,7 +258,7 @@ export class ChunkedCowDisk {
   }
 
   writeSector(lba, inBuf) {
-    if (lba < 0 || lba >= this.sectorCount) return false;
+    if (!Number.isSafeInteger(lba) || lba < 0 || lba >= this.sectorCount) return false;
     this.writeCount++;
     let slot = this.overlay.get(lba);
     if (!slot) {
@@ -228,7 +305,7 @@ export class ChunkedCowDisk {
       return Promise.reject(new Error('ChunkedCowDisk disposed'));
     }
     const meta = this.chunksMeta[chunkIdx];
-    if (!meta) {
+    if (!Number.isSafeInteger(chunkIdx) || chunkIdx < 0 || chunkIdx >= this.chunkCount || !meta) {
       return Promise.reject(new Error(`Chunk index out of range: ${chunkIdx}`));
     }
     if (meta.zero) {
@@ -285,7 +362,15 @@ export class ChunkedCowDisk {
             abortErr.name = 'AbortError';
             throw abortErr;
           }
+          if (!(fetched instanceof Uint8Array || fetched instanceof ArrayBuffer) ||
+              fetched.byteLength > this.chunkSize * 2 || !fetched.byteLength) {
+            throw new ChunkIntegrityError(`Chunk ${chunkIdx} invalid input size`, { chunkIndex: chunkIdx });
+          }
           const fetchedU8 = fetched instanceof Uint8Array ? fetched : new Uint8Array(fetched);
+          if (meta.gzipBytes !== undefined && fetchedU8[0] === 0x1f && fetchedU8[1] === 0x8b &&
+              fetchedU8.byteLength !== meta.gzipBytes) {
+            throw new ChunkIntegrityError(`Chunk ${chunkIdx} gzip size mismatch`, { chunkIndex: chunkIdx });
+          }
           let raw;
           try {
             raw = await maybeGunzip(fetchedU8, {

@@ -1,12 +1,12 @@
 {
   "name": "longmode",
-  "version": "0.2.1",
+  "version": "0.3.0-rc.1",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Clean-room pure-JavaScript x86-64 emulator for running TempleOS V5.03 in a browser Web Worker from a user-supplied post-boot snapshot",
+  "description": "JavaScript x86-64 emulator for TempleOS V5.03 snapshots, with optional worker WebAssembly acceleration",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.4.0"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",

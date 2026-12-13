@@ -22,6 +22,8 @@ export const SNAPSHOT_VERSION = 1;
 export const SNAPSHOT_PAGED_VERSION = 2;
 export const SNAPSHOT_PAGE_SIZE = 4096;
 const GROUP_PAGES = 32;
+const MAX_RAM_BYTES = 512 * 1024 * 1024;
+const MAX_HEADER_BYTES = 2 * 1024 * 1024; // Includes up to 4096 cold group descriptors.
 
 const textDecoder = new TextDecoder('utf-8');
 const textEncoder = new TextEncoder();
@@ -50,6 +52,24 @@ function makeSizeError(message) {
   return err;
 }
 
+function validateLimits(expectedBytes, maxBytes) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > DEFAULT_MAX_GUNZIP_BYTES) {
+    throw makeSizeError('Invalid decompression limit: maxBytes');
+  }
+  if (expectedBytes !== null &&
+      (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0 || expectedBytes > maxBytes)) {
+    throw makeSizeError('Invalid expectedBytes: must be within decompression limit');
+  }
+}
+
+function inputView(bytes) {
+  if (!(bytes instanceof Uint8Array || bytes instanceof ArrayBuffer) ||
+      bytes.byteLength > DEFAULT_MAX_GUNZIP_BYTES) {
+    throw makeSizeError('Invalid or oversized input buffer');
+  }
+  return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+}
+
 /**
  * Stream-decompress a gzip Uint8Array into a bounded output buffer using native
  * DecompressionStream('gzip'), avoiding duplicate chunks[] + join copies.
@@ -64,15 +84,14 @@ export async function gunzipBytes(
   if (signal?.aborted) {
     throw makeAbortError();
   }
-  const src = gzBytes instanceof Uint8Array ? gzBytes : new Uint8Array(gzBytes);
-  const limit = expectedBytes !== null ? Math.min(maxBytes, expectedBytes) : maxBytes;
-  if (!Number.isInteger(limit) || limit < 0) {
-    throw new Error(`Invalid decompression limit: ${limit}`);
-  }
+  validateLimits(expectedBytes, maxBytes);
+  const src = inputView(gzBytes);
+  const limit = expectedBytes ?? maxBytes;
 
+  const safeHintCap = Math.min(limit, Math.max(262_144, src.byteLength * 32));
   let initialCap;
   if (expectedBytes !== null) {
-    initialCap = expectedBytes;
+    initialCap = safeHintCap;
   } else {
     let hint = 0;
     if (src.byteLength >= 18) {
@@ -83,7 +102,6 @@ export async function gunzipBytes(
         (src[src.byteLength - 1] << 24)
       ) >>> 0;
     }
-    const safeHintCap = Math.min(limit, Math.max(262_144, src.byteLength * 32));
     initialCap = (hint > 0 && hint <= safeHintCap)
       ? hint
       : Math.min(limit, Math.max(65_536, src.byteLength * 4));
@@ -94,7 +112,13 @@ export async function gunzipBytes(
 
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();
-  const writePromise = writer.write(src).then(() => writer.close());
+  // Keep the inflater's queued output bounded even for highly compressible input.
+  const writePromise = (async () => {
+    for (let i = 0; i < src.byteLength; i += 16384) {
+      await writer.write(src.subarray(i, i + 16384));
+    }
+    await writer.close();
+  })();
   // Prevent unhandledRejection when corrupt/aborted input errors the readable side first
   writePromise.catch(() => {});
 
@@ -151,23 +175,34 @@ export async function gunzipBytes(
  * Detect gzip magic (0x1f 0x8b) and decompress transparently if gzipped.
  */
 export async function maybeGunzip(bytes, opts = undefined) {
+  bytes = inputView(bytes);
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
     return gunzipBytes(bytes, opts);
   }
-  if (opts?.expectedBytes !== undefined && opts.expectedBytes !== null && bytes.byteLength !== opts.expectedBytes) {
-    throw makeSizeError(`Payload size mismatch: expected ${opts.expectedBytes}, got ${bytes.byteLength}`);
+  const { expectedBytes = null, maxBytes = DEFAULT_MAX_GUNZIP_BYTES } = opts ?? {};
+  validateLimits(expectedBytes, maxBytes);
+  if (expectedBytes !== null && bytes.byteLength !== expectedBytes) {
+    throw makeSizeError(`Payload size mismatch: expected ${expectedBytes}, got ${bytes.byteLength}`);
   }
-  if (opts?.maxBytes !== undefined && bytes.byteLength > opts.maxBytes) {
-    throw makeSizeError(`Payload size exceeds limit (${opts.maxBytes} bytes)`);
+  if (bytes.byteLength > maxBytes) {
+    throw makeSizeError(`Payload size exceeds limit (${maxBytes} bytes)`);
   }
   return bytes;
 }
 
-function validateHotAndCold(ramSize, uniquePageCount, mappingCount, getMapping, coldGroups) {
-  if (!Number.isInteger(ramSize) || ramSize <= 0 || ramSize % SNAPSHOT_PAGE_SIZE !== 0) {
+function validatePageCounts(ramSize, uniquePageCount, mappingCount) {
+  if (!Number.isSafeInteger(ramSize) || ramSize <= 0 || ramSize > MAX_RAM_BYTES ||
+      ramSize % SNAPSHOT_PAGE_SIZE !== 0) {
     throw new Error(`Invalid snapshot RAM size: ${ramSize}`);
   }
   const maxPages = ramSize / SNAPSHOT_PAGE_SIZE;
+  if (uniquePageCount > maxPages || mappingCount > maxPages) {
+    throw new Error('Snapshot page counts exceed RAM size');
+  }
+  return maxPages;
+}
+
+function validateHotAndCold(maxPages, uniquePageCount, mappingCount, getMapping, coldGroups) {
   const hotSet = new Uint8Array(maxPages);
   for (let i = 0; i < mappingCount; i++) {
     const [pageIdx, uniqueId] = getMapping(i);
@@ -226,7 +261,7 @@ export async function encodeSnapshot(header, uniquePagesBytes, mappingsUint32) {
   const isPaged = header.coldGroups !== undefined;
   const formatVersion = isPaged ? SNAPSHOT_PAGED_VERSION : SNAPSHOT_VERSION;
   validateHotAndCold(
-    header.ramSize,
+    validatePageCounts(header.ramSize, uniquePageCount, mappingCount),
     uniquePageCount,
     mappingCount,
     (i) => [mappingsUint32[i * 2], mappingsUint32[i * 2 + 1]],
@@ -255,6 +290,9 @@ export async function encodeSnapshot(header, uniquePagesBytes, mappingsUint32) {
     payloadSha256,
   };
   const headerBytes = textEncoder.encode(JSON.stringify(fullHeader));
+  if (headerBytes.byteLength > MAX_HEADER_BYTES) {
+    throw makeSizeError('Snapshot header length exceeds limit');
+  }
 
   const out = new Uint8Array(12 + headerBytes.byteLength + payloadSize);
   const oView = new DataView(out.buffer);
@@ -271,9 +309,7 @@ export async function encodeSnapshot(header, uniquePagesBytes, mappingsUint32) {
  * (accepts either raw .tosnap or gzip-compressed .tosnap.gz Uint8Array).
  */
 export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
-  const raw = await maybeGunzip(
-    inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes),
-  );
+  const raw = await maybeGunzip(inputBytes);
 
   if (raw.byteLength < 20) {
     throw new Error(`Snapshot too small (${raw.byteLength} bytes)`);
@@ -291,7 +327,7 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
   }
 
   const headerLen = view.getUint32(8, true);
-  if (headerLen === 0 || 12 + headerLen + 8 > raw.byteLength) {
+  if (headerLen === 0 || headerLen > MAX_HEADER_BYTES || 12 + headerLen + 8 > raw.byteLength) {
     throw new Error(`Corrupt snapshot header length: ${headerLen}`);
   }
 
@@ -326,7 +362,15 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
     );
   }
 
-  if (verifyHash && header.payloadSha256) {
+  const pView = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const uniquePageCount = pView.getUint32(0, true);
+  const mappingCount = pView.getUint32(4, true);
+  const maxPages = validatePageCounts(header.ramSize, uniquePageCount, mappingCount);
+  if (verifyHash !== false) {
+    if (!Object.hasOwn(header, 'payloadSha256') || typeof header.payloadSha256 !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(header.payloadSha256)) {
+      throw new Error('Snapshot integrity check failed: missing or invalid payloadSha256');
+    }
     const actualHash = await sha256Hex(payload);
     if (actualHash !== header.payloadSha256) {
       throw new Error(
@@ -335,9 +379,6 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
     }
   }
 
-  const pView = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const uniquePageCount = pView.getUint32(0, true);
-  const mappingCount = pView.getUint32(4, true);
   const expectedBytes = 8 + uniquePageCount * SNAPSHOT_PAGE_SIZE + mappingCount * 8;
   if (payload.byteLength !== expectedBytes) {
     throw new Error(
@@ -349,7 +390,7 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
   const mappingsOffset = uniqueDataOffset + uniquePageCount * SNAPSHOT_PAGE_SIZE;
   const parsedMView = new DataView(payload.buffer, payload.byteOffset + mappingsOffset, mappingCount * 8);
   validateHotAndCold(
-    header.ramSize,
+    maxPages,
     uniquePageCount,
     mappingCount,
     (i) => [parsedMView.getUint32(i * 8, true), parsedMView.getUint32(i * 8 + 4, true)],
@@ -367,7 +408,6 @@ export async function parseSnapshot(inputBytes, { verifyHash = true } = {}) {
       if (!skipZeroFill) {
         targetRam.fill(0);
       }
-      const maxPages = header.ramSize / SNAPSHOT_PAGE_SIZE;
       const mView = new DataView(payload.buffer, payload.byteOffset + mappingsOffset, mappingCount * 8);
       for (let i = 0; i < mappingCount; i++) {
         const pageIdx = mView.getUint32(i * 8, true);

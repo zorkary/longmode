@@ -2,7 +2,7 @@
  * Clean-room pure-JavaScript x86-64 Long-Mode Interpreter.
  *
  * Architecture:
- * - Zero WebAssembly, zero eval/new Function/JIT, zero third-party deps.
+ * - Plain JS by default. A host may explicitly supply a Wasm accelerator.
  * - 16 x 64-bit GPRs stored as allocation-free paired Int32Arrays (gprLo, gprHi).
  * - Full prefix/REX/ModR/M/SIB/displacement/RIP-relative decoding.
  * - Accurate FS/GS overrides, IA32_FS_BASE / IA32_GS_BASE MSRs, x87 FPU,
@@ -56,9 +56,7 @@ import {
   EA_BASE_DISP, EA_BASE_IDX_DISP, EA_IDX_DISP, EA_DISP_ONLY, EA_RIP_REL,
   SEG_FS, SEG_GS,
 } from './decode-cache.js';
-import { WasmStateBridge, EXIT_BUDGET, EXIT_RIP, EXIT_SLOW_OP, EXIT_INDIRECT } from '../../wasm/wasm-state.js';
-import { createWasmInterpreter } from '../../wasm/wasm-interp.js';
-import { WasmRegionJit } from '../../wasm/wasm-jit.js';
+import { EXIT_BUDGET, EXIT_RIP, EXIT_SLOW_OP, EXIT_INDIRECT } from './exit.js';
 
 // Lazy RFLAGS op tags (0 = materialized directly in this.rflags)
 const LF_NONE    = 0;
@@ -111,8 +109,8 @@ export class Cpu {
     this.io = ioBus;
     this.pic = pic;
     this.lapic = lapic;
-    this.wasmMode = wasmMode;
-    this.wasmBridge = memory?.wasmMemory ? new WasmStateBridge(memory) : null;
+    this.wasmMode = memory?.accelerator ? wasmMode : 'off';
+    this.wasmBridge = memory?.accelerator ? new memory.accelerator.WasmStateBridge(memory) : null;
     this.wasmInterp = null;
     this.wasmJit = null;
     this.wasmStats = {
@@ -201,7 +199,7 @@ export class Cpu {
     // Bounded data-only decoded basic-block cache (shared with WebAssembly.Memory)
     this.decodeCache = new DecodeCache(this.mem);
     if (this.wasmMode === 'jit' && this.wasmBridge) {
-      this.wasmJit = new WasmRegionJit(this.mem, this.decodeCache);
+      this.wasmJit = new this.mem.accelerator.WasmRegionJit(this.mem, this.decodeCache);
     }
     this.mem.onCodePageWrite = (physPage) => {
       this.decodeCache.bumpChainGen();
@@ -1331,7 +1329,7 @@ export class Cpu {
       }
       if (this.wasmMode === 'jit' && this.wasmBridge) {
         if (!this.wasmJit) {
-          this.wasmJit = new WasmRegionJit(this.mem, this.decodeCache);
+          this.wasmJit = new this.mem.accelerator.WasmRegionJit(this.mem, this.decodeCache);
           this.decodeCache.onFlush = () => this.wasmJit.flushAll();
         }
         return this._runBurstWasmJit(maxSteps, vTimeStartNs, nsPerInstr);
@@ -2285,7 +2283,7 @@ export class Cpu {
    */
   _runBurstWasmInterp(maxSteps, vTimeStartNs, nsPerInstr) {
     if (!this.wasmInterp) {
-      this.wasmInterp = createWasmInterpreter(this.mem);
+      this.wasmInterp = this.mem.accelerator.createWasmInterpreter(this.mem);
     }
     const bridge = this.wasmBridge;
     const interp = this.wasmInterp;
@@ -2375,7 +2373,7 @@ export class Cpu {
    */
   _runBurstWasmJit(maxSteps, vTimeStartNs, nsPerInstr) {
     if (!this.wasmInterp) {
-      this.wasmInterp = createWasmInterpreter(this.mem);
+      this.wasmInterp = this.mem.accelerator.createWasmInterpreter(this.mem);
     }
     const bridge = this.wasmBridge;
     const interp = this.wasmInterp;

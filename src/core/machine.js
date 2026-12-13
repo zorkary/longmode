@@ -47,7 +47,8 @@ export class TempleMachine {
     this.onSpeakerChange = onSpeakerChange;
     this.onSystemReset = onSystemReset;
     this.readSnapshotPage = readSnapshotPage;
-    this.wasmMode = wasmMode;
+    this.wasmMode = wasmMode === 'jit' || wasmMode === 'interp' ? wasmMode : 'off';
+    this._accelerator = null;
 
     // Devices
     this.vga = new VgaDevice();
@@ -135,6 +136,14 @@ export class TempleMachine {
     const t0 = performance.now();
     const snapU8 = snapshotBytes instanceof Uint8Array ? snapshotBytes : new Uint8Array(snapshotBytes);
     const parsed = await parseSnapshot(snapU8, { verifyHash });
+    let accelerator = null;
+    if (this.wasmMode !== 'off' && typeof WebAssembly !== 'undefined') {
+      try {
+        ({ accelerator } = await import('../wasm/accelerator.js'));
+      } catch {
+        // Embedders may leave the optional modules out of the distribution.
+      }
+    }
     if (this._disposed || gen !== this._lifecycleGen) {
       if (diskOrBytes && diskOrBytes !== this.disk && typeof diskOrBytes.dispose === 'function') {
         diskOrBytes.dispose();
@@ -142,6 +151,8 @@ export class TempleMachine {
       return null;
     }
     const parseMs = performance.now() - t0;
+    this._accelerator = accelerator;
+    if (!accelerator) this.wasmMode = 'off';
 
     this._retainedSnapshotBytes = snapU8;
     this._snapshotHeader = parsed.header;
@@ -181,17 +192,39 @@ export class TempleMachine {
     const { header } = parsed;
     // Allocate untouched RAM on paged reset. Clearing all 256 MiB commits
     // every physical page and loses the benefit of the sparse working set.
-    const isFreshMem = !!header.coldGroups || !this.mem || this.mem.ramSize !== header.ramSize;
+    const isFreshMem = !!header.coldGroups || !this.mem || this.mem.ramSize !== header.ramSize ||
+      this.mem.accelerator !== this._accelerator;
     if (isFreshMem) {
       // Fresh zero-filled ArrayBuffer: skip full-buffer fill(0) so untouched guest
       // pages stay demand-paged virtual memory instead of faulting into RSS.
-      this.mem = new Memory({
+      const memoryOptions = {
         ramSize: header.ramSize,
         vga: this.vga,
         lapic: this.lapic,
         ioapic: this.ioapic,
         hpet: this.hpet,
+      };
+      const newCpu = () => new Cpu({
+        memory: this.mem, ioBus: this.io, pic: this.pic, lapic: this.lapic, wasmMode: this.wasmMode,
       });
+      // Only fall back before executing any guest code. Never catch guest
+      // faults, retry an instruction, or replay I/O to switch engines.
+      if (this._accelerator) {
+        try {
+          this.mem = new Memory({ ...memoryOptions, accelerator: this._accelerator });
+          this.cpu = newCpu();
+          this.cpu.wasmInterp = this._accelerator.createWasmInterpreter(this.mem);
+        } catch (err) {
+          if (!['CompileError', 'LinkError', 'RangeError'].includes(err.name)) throw err;
+          this._accelerator = null;
+          this.wasmMode = 'off';
+          this.mem = this.cpu = null;
+        }
+      }
+      if (!this._accelerator) {
+        this.mem = new Memory(memoryOptions);
+        this.cpu = newCpu();
+      }
     }
     parsed.restoreRam(this.mem.ram, { skipZeroFill: isFreshMem });
     this.mem.ensurePage = header.coldGroups
@@ -201,15 +234,7 @@ export class TempleMachine {
     this.mem.codeLines.fill(0);
     this.mem.flushTlb();
 
-    if (!this.cpu || isFreshMem) {
-      this.cpu = new Cpu({
-        memory: this.mem,
-        ioBus: this.io,
-        pic: this.pic,
-        lapic: this.lapic,
-        wasmMode: this.wasmMode,
-      });
-    } else {
+    if (!isFreshMem) {
       this.cpu.decodeCache.flush();
       if (this.cpu.wasmJit) this.cpu.wasmJit.flushAll();
     }

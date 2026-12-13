@@ -1,36 +1,58 @@
-# Security Policy
+# Security policy
 
-## Threat Model and Isolation Boundaries
+## Reporting
 
-`longmode` executes arbitrary x86-64 guest code (including runtime-compiled HolyC) inside a browser Web Worker. All guest memory, disk reads/writes, VGA output, and `0xE9` bridge messages are treated as **untrusted data**.
+Report security issues privately to the maintainer. When private vulnerability
+reporting is available, use the [private report form](https://github.com/zorkary/longmode/security/advisories/new).
+During private review, use the maintainer's existing private review channel if
+the form is unavailable. Do not put sensitive details in public issues.
 
-The emulator enforces the following isolation boundaries:
+Include the commit, operating system, browser or Node version, active engine
+and a minimal synthetic test where possible. Do not send guest disk images,
+snapshots, private files, secrets or dumps of a live machine.
 
-1. **Strict Content Security Policy (`browser/server.mjs`):**
-   ```http
-   Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
-   ```
-   No `unsafe-eval`, no `wasm-unsafe-eval`, no `unsafe-inline`, and no third-party origins are required or permitted.
-2. **Zero host execution primitives:** The emulator core and Worker never call `eval()`, `new Function()`, `WebAssembly`, `import()` of guest-supplied data, or DOM APIs from guest state.
-3. **Bounded `0xE9` host-guest bridge and Worker traffic (`src/core/devices/bridge.js`, `src/worker/emulator-worker.js`):**
-   - Text/bytes only (UTF-8 decoded with `{ fatal: false }`).
-   - Guest-to-host lines are strictly bounded to `BRIDGE_MAX_LINE_BYTES` (4,096 bytes); oversized lines are discarded until the next newline.
-   - Host-to-guest input queue is strictly bounded to `BRIDGE_MAX_RX_QUEUE_BYTES` (8,192 bytes); excess bytes are dropped cleanly.
-   - Worker-to-host `bridge` and `speaker` messages are rate-limited to 64 messages/second each before reaching the UI, with drop counts exposed in `stats` telemetry.
-   - The host UI renders bridge text strictly via `textContent`, never `innerHTML`, and never executes or navigates to guest-supplied strings.
-4. **Immutable base disk, strict fetch policy, and disposable CoW overlay:**
-   - Guest IDE writes never touch the host filesystem or modify the base disk image; they live solely in an in-memory `Map` cleared on `reset()` or `dispose()`.
-   - When using demand-loaded chunks (`src/core/devices/chunked-disk.js`), every chunk filename is validated against `/^c\d{4}\.bin\.gz$/`, fetched with `{ credentials: 'omit', mode: 'same-origin', redirect: 'error' }`, decompressed via `DecompressionStream`, and verified against its pinned SHA-256 hash in `manifest.json` before entering the cache (`ChunkIntegrityError` halts execution on mismatch).
-5. **Snapshot integrity, bounded streaming decompression, and optional TOSNAP v2 paging (`src/core/snapshot.js`, `src/core/snapshot-pages.js`):**
-   - `gunzipBytes()` streams into bounded output buffers with mid-stream `maxBytes`/`expectedBytes` enforcement (aborting oversized payloads before allocation) and `AbortSignal` cancellation.
-   - Snapshots are SHA-256 verified over their payload and rejected on duplicate, out-of-range, or overlapping hot/cold page mappings.
-   - Paged snapshots use `formatVersion = 2` so v1-only readers reject incomplete RAM loudly.
-   - Using `sharedPageReader()` in a browser requires cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`) and host-side SHA-256 verification before copying any cold group into the `SharedArrayBuffer`.
-6. **Pinned local asset allowlist (`browser/server.mjs`):**
-   - The local demo server binds exclusively to `127.0.0.1`, accepts only `GET`/`HEAD`, rejects path traversal, and serves only an explicit pinned set of source modules and manifest-listed chunk filenames.
-7. **Isolated offline snapshot capture (`tools/qemu-*.mjs`):**
-   - QEMU is invoked strictly with `-nic none -smp 1` and private local Unix-domain QMP sockets inside the project directory. No virtual networking, host folder sharing, clipboard passthrough, USB passthrough, or host mounting of guest filesystems is ever used.
+## Trust boundaries
 
-## Reporting a Vulnerability
+The guest can run arbitrary guest code. Treat all of its output, including
+framebuffer pixels, filenames and port messages, as untrusted. A worker keeps
+CPU work off the main thread; it is not a security boundary against malicious
+JavaScript. Do not rely on this research emulator to contain hostile software.
 
-If you discover a security issue (such as a CSP bypass, sandbox/bridge escape, integrity-check bypass, or server path traversal), please report it privately to the repository maintainer before public disclosure. *(Contact instructions to be added when a public repository home is established.)*
+Use trusted local assets and keep the checkout and generated files private.
+The default server is for local testing, not production hosting. Do not expose it
+through a tunnel or on a public interface. A process with access to your machine
+can request assets on its loopback port. Never put credentials in the guest.
+
+- **Browser policy.** By default the page and worker are same-origin only, with
+  no inline script, JavaScript evaluation or Wasm compilation. The page does
+  not request acceleration unless the host opts in with `LONGMODE_WASM=1` and
+  the URL explicitly selects `wasm=interp` or `wasm=jit`. The optional server
+  adds `'wasm-unsafe-eval'` only to the dedicated worker entry response. It does
+  not add `'unsafe-eval'`. Do not enable acceleration on an origin that requires
+  a strict no-Wasm policy. An unsupported engine can fall back before execution.
+  Guest faults do not trigger replay in another engine.
+- **Local server.** The demo binds to 127.0.0.1. It checks the Host header, permits
+  GET and HEAD only, and limits responses to pinned modules and local assets.
+  A complete page pack is needed to advertise automatic v2 paging. Stop the
+  server before rebuilding or replacing a pack.
+- **Integrity.** The installer checks the pinned SHA-256 and legacy ISO checksums.
+  Snapshot restore checks the payload digest by default. Chunk and page readers
+  verify nonzero data against the manifest or index. These checks detect damage,
+  not malicious replacement of both data and metadata. They do not authenticate
+  the header, the source of the disk, or a third-party pack. Embedders must
+  independently pin the complete container, manifest and disk. Do not turn off
+  verification for externally supplied input.
+- **Resources.** Supported RAM is bounded at 512 MiB. The parser limits the
+  header, decompression and mapping sizes. The worker limits outbound bridge
+  and speaker messages; the UI retains a bounded recent history and renders
+  received text with `textContent`. These limits do not guarantee a memory or
+  CPU budget: a guest can run indefinitely and dirty disk sectors. Stop an
+  unresponsive guest by terminating its worker.
+- **Storage.** Browser disk changes use a temporary copy-on-write overlay.
+  Installation and capture are different: these local tools intentionally
+  write files. Run them in a private checkout with a current, trusted QEMU.
+  The VM has no virtual network or shared host folders. Host-generated snapshots,
+  disks, logs and screenshots may contain guest data and must stay out of Git.
+
+Security fixes target the latest reviewed source. No long-term support branch
+or independent security certification is claimed.

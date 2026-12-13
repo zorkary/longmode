@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
+import { EventEmitter } from 'node:events';
+import { QmpClient } from '../tools/qmp.mjs';
 import {
+  captureArgs,
+  runCli,
+  withCaptureSocket,
   parseIrq14,
   parseHltState,
   parsePicState,
@@ -112,6 +118,71 @@ function createExistingSnapshotFixture() {
     },
   };
 }
+
+test('overlapping runs clean up only their own private QMP paths', async () => {
+  const outer = await withCaptureSocket(async (first) => {
+    assert.equal(fs.statSync(path.dirname(first)).mode & 0o077, 0);
+    fs.writeFileSync(first, 'first');
+    await assert.rejects(withCaptureSocket(async (second) => {
+      assert.notEqual(first, second);
+      fs.writeFileSync(second, 'second');
+      throw new Error('launch failed');
+    }), /launch failed/);
+    assert.equal(fs.readFileSync(first, 'utf8'), 'first');
+    return first;
+  });
+  assert.equal(fs.existsSync(path.dirname(outer)), false);
+});
+
+test('QEMU option paths double commas for both disk modes and QMP', () => {
+  for (const base of [true, false]) {
+    const args = captureArgs('a,b,c.raw', base, 'x,y/qmp', 256);
+    const drive = args[args.indexOf('-drive') + 1];
+    assert.ok(drive.startsWith('file=a,,b,,c.raw,format=raw,'));
+    assert.equal(drive.includes('snapshot=on'), base);
+    assert.equal(args[args.indexOf('-qmp') + 1], 'unix:x,,y/qmp,server,nowait');
+  }
+});
+
+test('capture rejects oversized RAM and linked outputs before launch', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lm-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  await assert.rejects(runCli(['capture', '--ram-mb', '513'], root), /Invalid --ram-mb/);
+  await assert.rejects(captureQuiescentSnapshot(null, { ramMb: 513 }), /RAM size/);
+  assert.deepEqual(fs.readdirSync(root), []);
+  fs.symlinkSync('.', path.join(root, 'captures'), 'dir');
+  for (const size of ['256', '512']) {
+    await assert.rejects(runCli(['capture', '--ram-mb', size], root), /Invalid output directory/);
+  }
+});
+
+test('silent greeting, malformed data and lost replies terminate QMP waits', async (t) => {
+  let socket;
+  let connect = false;
+  t.mock.method(net, 'createConnection', () => {
+    socket = new EventEmitter();
+    socket.setEncoding = () => {};
+    socket.destroy = () => {};
+    socket.write = () => {};
+    if (connect) queueMicrotask(() => socket.emit('connect'));
+    return socket;
+  });
+  await assert.rejects(new QmpClient('synthetic').connect(10), /Timed out/);
+  connect = true;
+  await assert.rejects(new QmpClient('synthetic').connect(10), /Timed out/);
+  for (const event of ['close', 'error', 'data']) {
+    const client = new QmpClient('synthetic');
+    await client._connectOnce();
+    const reply = client.execute('stop');
+    socket.emit(event, event === 'data' ? 'invalid\n' : new Error('lost'));
+    await assert.rejects(reply, event === 'data' ? SyntaxError : /closed|lost/);
+    assert.equal(client.waiters.length, 0);
+  }
+  const client = new QmpClient('synthetic');
+  await client._connectOnce();
+  await assert.rejects(client._nextMessage(10), /Timed out/);
+  await assert.rejects(client.execute('stop'), /Timed out/);
+});
 
 test('strict telemetry parsers reject missing or malformed IRQ14, HLT, and PIC fields', () => {
   assert.throws(() => parseIrq14('IRQ statistics for ioapic:\n 0: 100\n'), /missing IRQ14/i);
@@ -384,6 +455,9 @@ test('success: waits for 1.5 s quiet IRQ14, retries until HLT=1 + both PICs idle
     assert.equal(res.quiescence.attempts, 3);
 
     // Verify snapshot was atomically replaced with new artifacts
+    assert.equal(fs.statSync(fx.rawSnapDir).mode & 0o077, 0);
+    assert.equal(fs.statSync(fx.baseDiskPath).mode & 0o077, 0);
+    assert.equal(fs.statSync(res.screenshot).mode & 0o077, 0);
     assert.equal(fs.readFileSync(path.join(fx.rawSnapDir, 'registers.txt'), 'utf8'), IDLE_REGS);
     assert.equal(fs.readFileSync(path.join(fx.rawSnapDir, 'pic.txt'), 'utf8'), IDLE_PIC);
     assert.equal(fs.readFileSync(path.join(fx.rawSnapDir, 'irq.txt'), 'utf8'), makeIrqOutput(5832));
