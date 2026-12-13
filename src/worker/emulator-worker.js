@@ -6,7 +6,7 @@
  * zero-copy and never builds an unbounded queue.
  */
 
-import { sharedPageReader } from '../core/snapshot-pages.js';
+import { sharedPageReader, syncHttpPageReader } from '../core/snapshot-pages.js';
 import { TempleMachine } from '../core/machine.js';
 import { VGA_WIDTH, VGA_HEIGHT } from '../core/devices/vga.js';
 import { ChunkedCowDisk } from '../core/devices/chunked-disk.js';
@@ -48,6 +48,9 @@ let lastPostedGuestFlushes = -1;
 let lastFramePostWallMs = 0;
 let framesSentInWindow = 0;
 let framesSkippedNoopInWindow = 0;
+
+let ramPagesFetched = 0;
+let ramPageBytesLoaded = 0;
 
 // Real-time pacing & performance counters
 let lastWallMs = 0;
@@ -204,6 +207,7 @@ function maybeSendStats(nowMs) {
     lastKeyLatencyMs,
     bridgeDroppedMessages,
     speakerDroppedMessages,
+    ramPageStats: { groupsFetched: ramPagesFetched, bytesLoaded: ramPageBytesLoaded },
     ...st,
   });
 
@@ -357,19 +361,30 @@ self.onmessage = async (event) => {
         }
         disposed = false;
         resetTrafficBudgets();
+        ramPagesFetched = 0;
+        ramPageBytesLoaded = 0;
         const reqSlowdown = Number(msg.workerSlowdown);
         workerSlowdown = Number.isFinite(reqSlowdown) && reqSlowdown >= 1 && reqSlowdown <= 16 ? reqSlowdown : 1;
         if (framePool.length === 0) {
           framePool = [new ArrayBuffer(FRAME_BYTES), new ArrayBuffer(FRAME_BYTES)];
         }
         let localVm = null;
+        let pageReader = null;
+        if (msg.pageChannel) {
+          pageReader = sharedPageReader(msg.pageChannel, request => {
+            if (!disposed && vm === localVm) self.postMessage(request);
+          });
+        } else if (typeof msg.pageBaseUrl === 'string' && msg.pageBaseUrl.length > 0) {
+          pageReader = syncHttpPageReader(msg.pageBaseUrl, {
+            onFetch: (_idx, bytes) => {
+              ramPagesFetched++;
+              ramPageBytesLoaded += bytes;
+            },
+          });
+        }
         localVm = new TempleMachine({
           deterministic: Boolean(msg.deterministic),
-          readSnapshotPage: msg.pageChannel
-            ? sharedPageReader(msg.pageChannel, request => {
-              if (!disposed && vm === localVm) self.postMessage(request);
-            })
-            : null,
+          readSnapshotPage: pageReader,
           onBridgeMessage: (text) => {
             if (disposed || vm !== localVm) return;
             emitBoundedBridge(text);
@@ -407,7 +422,7 @@ self.onmessage = async (event) => {
             diskBackend = new ChunkedCowDisk({
               manifest: msg.diskManifest,
               baseUrl: msg.diskBaseUrl || '/snapshots/disk-chunks',
-              maxCacheBytes: msg.maxDiskCacheBytes || (16 * 1024 * 1024),
+              maxCacheBytes: msg.maxDiskCacheBytes || (8 * 1024 * 1024),
               readAhead: msg.diskReadAhead ?? 1,
             });
           } else if (msg.disk) {

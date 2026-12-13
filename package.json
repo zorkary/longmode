@@ -17,6 +17,7 @@
     "qemu:capture:512m": "node tools/qemu-capture.mjs capture --ram-mb 512",
     "pack:snapshot:256m": "node tools/pack-snapshot.mjs --ram-mb 256",
     "pack:snapshot:512m": "node tools/pack-snapshot.mjs --ram-mb 512",
+    "pack:paged:256m": "node tools/pack-paged-snapshot.mjs --ram-mb 256",
     "pack:chunks": "node tools/pack-disk-chunks.mjs",
     "run:headless": "node tools/run-headless.mjs",
     "verify:guest": "node tools/verify-guest.mjs",

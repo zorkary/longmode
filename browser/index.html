@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>longmode - TempleOS V5.03 (Pure JS)</title>
   <link rel="stylesheet" href="/browser/styles.css">
 </head>
@@ -15,11 +15,49 @@
         <button id="btn-dispose" type="button" disabled>Dispose</button>
         <button id="btn-pointer" type="button" disabled>Lock Mouse</button>
       </div>
+      <div class="controls mobile-view-controls">
+        <button id="btn-kbd" type="button" disabled aria-expanded="false">Keyboard</button>
+        <button id="btn-touch-mode" type="button" disabled aria-pressed="true" data-mode="mouse">Touch: Mouse</button>
+        <button id="btn-rclick" type="button" disabled>R-Click</button>
+        <button id="btn-zoom" type="button" data-zoom="fit">Zoom: Fit</button>
+      </div>
       <div id="status" class="status">Loading snapshot...</div>
     </header>
 
-    <section class="stage">
+    <section id="stage" class="stage zoom-fit touch-mouse">
       <canvas id="screen" width="640" height="480" tabindex="0" aria-label="TempleOS 640x480 display"></canvas>
+    </section>
+
+    <section class="soft-input-bar" aria-label="Touch keyboard and modifier controls">
+      <div class="kbd-entry-row">
+        <input
+          id="mobile-kbd"
+          class="mobile-kbd"
+          type="text"
+          inputmode="text"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          enterkeyhint="send"
+          placeholder="Tap here or press Keyboard to type..."
+          aria-label="Soft keyboard input"
+          disabled
+        >
+        <button id="btn-send-enter" type="button" disabled>Enter</button>
+      </div>
+      <div class="key-strip">
+        <button type="button" class="vkey" data-code="Escape" disabled>Esc</button>
+        <button type="button" class="vkey" data-code="Tab" disabled>Tab</button>
+        <button type="button" class="vmod" data-mod="ShiftLeft" aria-pressed="false" disabled>Shift</button>
+        <button type="button" class="vmod" data-mod="ControlLeft" aria-pressed="false" disabled>Ctrl</button>
+        <button type="button" class="vmod" data-mod="AltLeft" aria-pressed="false" disabled>Alt</button>
+        <button type="button" class="vkey" data-code="Backspace" disabled>Bksp</button>
+        <button type="button" class="vkey" data-code="ArrowLeft" aria-label="Left arrow" disabled>&larr;</button>
+        <button type="button" class="vkey" data-code="ArrowUp" aria-label="Up arrow" disabled>&uarr;</button>
+        <button type="button" class="vkey" data-code="ArrowDown" aria-label="Down arrow" disabled>&darr;</button>
+        <button type="button" class="vkey" data-code="ArrowRight" aria-label="Right arrow" disabled>&rarr;</button>
+      </div>
     </section>
 
     <footer class="telemetry">
