@@ -93,6 +93,15 @@ export const OP_X87            = 75; // D8..DF x87 FPU op (does not break basic 
 export const OP_CMP64_RR_JCC   = 76; // Fused: CMP r64, r64 + Jcc rel (exact lazy flags preserved!)
 export const OP_CMP64_RI_JCC   = 77; // Fused: CMP r64, imm32 + Jcc rel (exact lazy flags preserved!)
 export const OP_TEST64_RR_JCC  = 78; // Fused: TEST r64, r64 + Jcc rel (exact lazy flags preserved!)
+export const OP_RDTSC          = 79; // 0F 31
+export const OP_ALU32_MI       = 80; // 81/83 [ea], imm32/imm8 (32-bit)
+export const OP_ALU8_RI        = 81; // 80 r8, imm8
+export const OP_ALU8_MI        = 82; // 80 [ea], imm8
+export const OP_PUSH_IMM       = 83; // 6A imm8 / 68 imm32 (sign-extended to 64-bit)
+export const OP_LODSB          = 84; // AC (non-REP)
+export const OP_STOSB          = 85; // AA (non-REP)
+export const OP_STOSD          = 86; // AB (non-REP, 32-bit)
+export const OP_LODSD          = 87; // AD (non-REP, 32-bit)
 
 // Effective-address modes stored in eaMode (3 bits)
 export const EA_NONE           = 0;
@@ -107,10 +116,10 @@ export const SEG_NONE          = 0;
 export const SEG_FS            = 1;
 export const SEG_GS            = 2;
 
-// Pool & block-table geometry (fixed bounded memory: ~2.4 MiB total)
-export const OP_STRIDE         = 8;     // 8 Int32s per decoded op
-export const MAX_POOL_OPS      = 65536; // 65,536 * 32 B = 2.0 MiB
-export const BLOCK_TABLE_SIZE  = 8192;  // power of 2
+// Pool & block-table geometry (fixed bounded memory: ~5.1 MiB total)
+export const OP_STRIDE         = 8;      // 8 Int32s per decoded op
+export const MAX_POOL_OPS      = 131072; // 131,072 * 32 B = 4.0 MiB
+export const BLOCK_TABLE_SIZE  = 16384;  // power of 2
 export const BLOCK_TABLE_MASK  = BLOCK_TABLE_SIZE - 1;
 export const MAX_BLOCK_OPS     = 48;
 
@@ -167,7 +176,9 @@ export class DecodeCache {
   }
 
   hashSlot(ripLo, ripHi) {
-    return (Math.imul(ripLo ^ Math.imul(ripHi, 0x9e3779b1), 0x45d9f3b) >>> 19) & BLOCK_TABLE_MASK;
+    let h = Math.imul(ripLo ^ Math.imul(ripHi, 0x9e3779b1), 0x45d9f3b);
+    h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+    return (h >>> 18) & BLOCK_TABLE_MASK;
   }
 
   /**
@@ -648,9 +659,21 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
       if (rexW) return emit(OP_CQO, 0);
       return makeFallback();
 
-    // LODSQ (48 AD)
+    // Non-REP string ops: STOSB (AA), STOSD (AB), LODSB (AC), LODSD/LODSQ (AD)
+    case 0xaa:
+      if (segOv === SEG_NONE) return emit(OP_STOSB, 0);
+      return makeFallback();
+    case 0xab:
+      if (opSize === 4 && segOv === SEG_NONE) return emit(OP_STOSD, 0);
+      return makeFallback();
+    case 0xac:
+      if (segOv === SEG_NONE) return emit(OP_LODSB, 0);
+      return makeFallback();
     case 0xad:
-      if (rexW && segOv === SEG_NONE) return emit(OP_LODSQ, 0);
+      if (segOv === SEG_NONE) {
+        if (rexW) return emit(OP_LODSQ, 0);
+        if (opSize === 4) return emit(OP_LODSD, 0);
+      }
       return makeFallback();
 
     // PUSH r64 (50..57) & POP r64 (58..5F)
@@ -735,6 +758,18 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
       );
     }
 
+    // Group 1 byte: ALU r/m8, imm8 (0x80)
+    case 0x80: {
+      if (!decodeModRmStatic(readByte, readI8, readI32, false, rexX, rexB)) return makeFallback();
+      const sub = _ea.reg & 7;
+      const imm = readByte();
+      if (imm < 0) return makeFallback();
+      if (!_ea.isMem) {
+        return emit(OP_ALU8_RI, pack(_ea.rm, 0, 0, 0, 0, 0, 0, hasRex, sub), 0, imm);
+      }
+      return emit(OP_ALU8_MI, pack(0, 0, _ea.base, _ea.idx, _ea.scale, segOv, _ea.mode, 0, sub), _ea.disp, imm);
+    }
+
     // Group 1: ALU r/m64|32, imm32 (0x81) / imm8 (0x83)
     case 0x81: case 0x83: {
       if (opSize !== 8 && opSize !== 4) return makeFallback();
@@ -752,7 +787,14 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
       if (opSize === 8) {
         return emit(OP_ALU64_MI, pack(0, 0, _ea.base, _ea.idx, _ea.scale, segOv, _ea.mode, 0, sub), _ea.disp, imm);
       }
-      return makeFallback();
+      return emit(OP_ALU32_MI, pack(0, 0, _ea.base, _ea.idx, _ea.scale, segOv, _ea.mode, 0, sub), _ea.disp, imm);
+    }
+
+    // PUSH imm32 (0x68) / PUSH imm8 (0x6A) sign-extended to 64-bit
+    case 0x68: case 0x6a: {
+      if (p66 && !rexW) return makeFallback();
+      const imm = op === 0x6a ? readI8() : readI32();
+      return emit(OP_PUSH_IMM, 0, 0, imm);
     }
 
     // MOVSXD r64, r/m32 (0x63)
@@ -1010,6 +1052,11 @@ function decodeSingleInstruction(readByte, readI8, readU16, readI32, getCurLo, i
     case 0x0f: {
       const op2 = readByte();
       if (op2 < 0) return makeFallback();
+
+      // RDTSC (0F 31)
+      if (op2 === 0x31) {
+        return emit(OP_RDTSC, 0);
+      }
 
       // Jcc rel32 (0F 80..8F)
       if (op2 >= 0x80 && op2 <= 0x8f) {

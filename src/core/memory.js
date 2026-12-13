@@ -224,7 +224,7 @@ export class Memory {
     }
 
     if (this.ensurePage && physPageHi === 0 && physPageLo < this.ramSize) this.ensurePage(physPageLo >>> 12);
-    const inVga = (physPageHi === 0 && physPageLo >= 0xa0000 && physPageLo < 0xc0000);
+    const inVga = (physPageHi === 0 && physPageLo >= 0xa0000 && physPageLo < 0xb0000);
     const fastRam = (physPageHi === 0 && physPageLo < this.ramSize && !inVga);
     const fl = TLB_PRESENT | (writable ? TLB_WRITABLE : 0) | (fastRam ? TLB_FAST_RAM : 0);
 
@@ -334,6 +334,10 @@ export class Memory {
     if (physHi !== 0) return;
     const p = physLo >>> 0;
     if (this.ensurePage && p < this.ramSize) this.ensurePage(p >>> 12);
+    if (p >= 0xa0000 && p <= 0xafffc && this.vga) {
+      this.vga.memWrite32(p - 0xa0000, val >>> 0);
+      return;
+    }
     if (p >= LAPIC_BASE && p < LAPIC_BASE + 0x1000 && this.lapic) {
       this.lapic.write32(p - LAPIC_BASE, val >>> 0);
       return;
@@ -381,7 +385,7 @@ export class Memory {
         fl = this._walkAndFillTlb(vLo, vHi, idx, false);
       }
       const physLo = (this.tlbPhysLo[idx] | off) >>> 0;
-      if (fl & TLB_FAST_RAM) return this.view.getUint16(physLo, true);
+      if (fl & TLB_FAST_RAM) return this.ram[physLo] | (this.ram[physLo + 1] << 8);
       const pHi = this.tlbPhysHi[idx];
       return this.physRead8(physLo, pHi) | (this.physRead8(physLo + 1, pHi) << 8);
     }
@@ -490,7 +494,8 @@ export class Memory {
       }
       const physLo = (this.tlbPhysLo[idx] | off) >>> 0;
       if (fl & TLB_FAST_RAM) {
-        this.view.setUint16(physLo, val & 0xffff, true);
+        this.ram[physLo] = val & 0xff;
+        this.ram[physLo + 1] = (val >>> 8) & 0xff;
         if (this.codePages[physLo >>> 12]) this._notifyWrite(physLo);
         return;
       }

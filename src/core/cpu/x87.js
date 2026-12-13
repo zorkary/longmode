@@ -152,34 +152,38 @@ export class X87Fpu {
   }
 
   st(i) {
-    return this.regs[this.physIndex(i)];
+    return this.regs[((this.fsw >>> 11) + i) & 7];
   }
 
   setSt(i, val) {
-    const phys = this.physIndex(i);
+    const phys = ((this.fsw >>> 11) + i) & 7;
     this.regs[phys] = val;
-    this.setTag(phys, this._tagForValue(val));
+    const tag = val === 0 ? 1 : (Number.isFinite(val) ? 0 : 2);
+    const shift = phys << 1;
+    this.ftw = (this.ftw & ~(3 << shift)) | (tag << shift);
   }
 
   push(val) {
-    const newTop = (this.top - 1) & 7;
-    this.top = newTop;
-    if (this.getTag(newTop) !== 3) {
+    const newTop = ((this.fsw >>> 11) - 1) & 7;
+    this.fsw = (this.fsw & ~0x3800) | (newTop << 11);
+    const shift = newTop << 1;
+    if (((this.ftw >>> shift) & 3) !== 3) {
       // Stack overflow
       this.fsw |= FSW_IE | FSW_SF | FSW_C1;
       this.regs[newTop] = NaN;
-      this.setTag(newTop, 2);
+      this.ftw = (this.ftw & ~(3 << shift)) | (2 << shift);
       return;
     }
     this.regs[newTop] = val;
-    this.setTag(newTop, this._tagForValue(val));
+    const tag = val === 0 ? 1 : (Number.isFinite(val) ? 0 : 2);
+    this.ftw = (this.ftw & ~(3 << shift)) | (tag << shift);
   }
 
   pop() {
-    const t = this.top;
+    const t = (this.fsw >>> 11) & 7;
     const val = this.regs[t];
-    this.setTag(t, 3); // empty
-    this.top = (t + 1) & 7;
+    this.ftw |= (3 << (t << 1)); // empty (11b)
+    this.fsw = (this.fsw & ~0x3800) | (((t + 1) & 7) << 11);
     return val;
   }
 

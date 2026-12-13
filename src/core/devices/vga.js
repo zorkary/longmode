@@ -322,6 +322,62 @@ export class VgaDevice {
   }
 
   /**
+   * Write 4 contiguous bytes (little-endian u32) to VGA aperture (0..0xFFFF).
+   * Accelerates Mode 0 single/multi-plane bulk copies (e.g., 32/64-bit guest framebuffer flushes).
+   */
+  memWrite32(offset, val) {
+    const off = offset & 0xffff;
+    const mapMask = this.seq[2] & 0x0f;
+    if (mapMask === 0) return;
+    if (
+      off <= 0xfffc &&
+      (this.gc[5] & 3) === 0 &&
+      (this.gc[1] & 0x0f) === 0 &&
+      this.gc[3] === 0 &&
+      this.gc[8] === 0xff
+    ) {
+      const b0 = val & 0xff;
+      const b1 = (val >>> 8) & 0xff;
+      const b2 = (val >>> 16) & 0xff;
+      const b3 = (val >>> 24) & 0xff;
+      const planes = this.planes;
+      let changed = false;
+      for (let p = 0; p < 4; p++) {
+        if (!(mapMask & (1 << p))) continue;
+        const base = p * VGA_PLANE_SIZE + off;
+        if (
+          planes[base] !== b0 || planes[base + 1] !== b1 ||
+          planes[base + 2] !== b2 || planes[base + 3] !== b3
+        ) {
+          planes[base] = b0;
+          planes[base + 1] = b1;
+          planes[base + 2] = b2;
+          planes[base + 3] = b3;
+          changed = true;
+        }
+      }
+      this.writeCount += 4;
+      if (changed) {
+        if (off + 3 < VGA_HEIGHT * VGA_STRIDE) {
+          const r0 = (off / VGA_STRIDE) | 0;
+          const r1 = ((off + 3) / VGA_STRIDE) | 0;
+          this.dirtyRows[r0] = 1;
+          if (r1 !== r0) this.dirtyRows[r1] = 1;
+        } else {
+          this.allDirty = true;
+        }
+        this.dirty = true;
+        this.frameVersion++;
+      }
+      return;
+    }
+    this.memWrite8(off, val & 0xff);
+    this.memWrite8((off + 1) & 0xffff, (val >>> 8) & 0xff);
+    this.memWrite8((off + 2) & 0xffff, (val >>> 16) & 0xff);
+    this.memWrite8((off + 3) & 0xffff, (val >>> 24) & 0xff);
+  }
+
+  /**
    * Port I/O read (8-bit).
    */
   ioRead8(port, virtualTimeNs = 0) {

@@ -49,6 +49,8 @@ import {
   OP_IMUL64_1OP, OP_IDIV64_1OP, OP_BT_M_IMM, OP_BT32_RI, OP_XLATB,
   OP_TEST8_RR, OP_TEST32_RI, OP_INC_M64, OP_DEC_M64, OP_X87,
   OP_CMP64_RR_JCC, OP_CMP64_RI_JCC, OP_TEST64_RR_JCC,
+  OP_RDTSC, OP_ALU32_MI, OP_ALU8_RI, OP_ALU8_MI, OP_PUSH_IMM,
+  OP_LODSB, OP_STOSB, OP_STOSD, OP_LODSD,
   BLOCK_TABLE_MASK,
   EA_BASE_DISP, EA_BASE_IDX_DISP, EA_IDX_DISP, EA_DISP_ONLY, EA_RIP_REL,
   SEG_FS, SEG_GS,
@@ -1665,6 +1667,101 @@ export class Cpu {
         gprLo[0] = (gprLo[0] & ~0xff) | mem.read8(eaLo, eaHi);
         return 0;
       }
+      case OP_ALU32_MI: {
+        const sub = (packed >>> 24) & 7;
+        this._calcEaCached(packed, disp, nextRipLo, curRipHi);
+        const a = mem.read32(this._ea[0], this._ea[1]) | 0;
+        const b = immLo | 0;
+        let r;
+        if (sub === 0) { r = (a + b) | 0; this._lfOp = LF_ADD32; this._lfCin = 0; }
+        else if (sub === 5 || sub === 7) { r = (a - b) | 0; this._lfOp = LF_SUB32; this._lfCin = 0; }
+        else if (sub === 2) {
+          if (this._lfOp !== LF_NONE) this._syncCarryFromLazy();
+          const cin = this.rflags & FLAG_CF;
+          r = (a + b + cin) | 0; this._lfOp = LF_ADD32; this._lfCin = cin;
+        } else if (sub === 3) {
+          if (this._lfOp !== LF_NONE) this._syncCarryFromLazy();
+          const bin = this.rflags & FLAG_CF;
+          r = (a - b - bin) | 0; this._lfOp = LF_SUB32; this._lfCin = bin;
+        } else if (sub === 1) { r = a | b; this._lfOp = LF_LOGIC32; }
+        else if (sub === 4) { r = a & b; this._lfOp = LF_LOGIC32; }
+        else { r = a ^ b; this._lfOp = LF_LOGIC32; }
+        this._lfALo = a; this._lfBLo = b; this._lfResLo = r;
+        if (sub !== 7) {
+          mem.write32(this._ea[0], this._ea[1], r >>> 0);
+          return mem.smcHit;
+        }
+        return 0;
+      }
+      case OP_ALU8_RI: {
+        const sub = (packed >>> 24) & 7;
+        const dst = packed & 15;
+        const hasRex = ((packed >>> 23) & 1) !== 0;
+        const a = this.getReg8(dst, hasRex);
+        const b = immLo & 0xff;
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        const r = this._execAlu32(sub, a, b, 1);
+        if (sub !== 7) this.setReg8(dst, r, hasRex);
+        return 0;
+      }
+      case OP_ALU8_MI: {
+        const sub = (packed >>> 24) & 7;
+        this._calcEaCached(packed, disp, nextRipLo, curRipHi);
+        const a = mem.read8(this._ea[0], this._ea[1]);
+        const b = immLo & 0xff;
+        if (this._lfOp !== LF_NONE) this._materializeFlags();
+        const r = this._execAlu32(sub, a, b, 1);
+        if (sub !== 7) {
+          mem.write8(this._ea[0], this._ea[1], r);
+          return mem.smcHit;
+        }
+        return 0;
+      }
+      case OP_PUSH_IMM: {
+        const oldLo = gprLo[4];
+        const newLo = (oldLo - 8) | 0;
+        const newHi = (gprHi[4] - ((oldLo >>> 0) < 8 ? 1 : 0)) | 0;
+        gprLo[4] = newLo; gprHi[4] = newHi;
+        mem.write64(newLo, newHi, immLo, immLo < 0 ? -1 : 0);
+        return mem.smcHit;
+      }
+      case OP_LODSB: {
+        const sLo = gprLo[6], sHi = gprHi[6];
+        gprLo[0] = (gprLo[0] & ~0xff) | mem.read8(sLo, sHi);
+        const st = (this.rflags & FLAG_DF) ? -1 : 1;
+        const nLo = (sLo + st) | 0;
+        gprHi[6] = (sHi + (st < 0 ? -1 : 0) + ((nLo >>> 0) < (sLo >>> 0) ? 1 : 0)) | 0;
+        gprLo[6] = nLo;
+        return 0;
+      }
+      case OP_STOSB: {
+        const dLo = gprLo[7], dHi = gprHi[7];
+        mem.write8(dLo, dHi, gprLo[0] & 0xff);
+        const st = (this.rflags & FLAG_DF) ? -1 : 1;
+        const nLo = (dLo + st) | 0;
+        gprHi[7] = (dHi + (st < 0 ? -1 : 0) + ((nLo >>> 0) < (dLo >>> 0) ? 1 : 0)) | 0;
+        gprLo[7] = nLo;
+        return mem.smcHit;
+      }
+      case OP_STOSD: {
+        const dLo = gprLo[7], dHi = gprHi[7];
+        mem.write32(dLo, dHi, gprLo[0] >>> 0);
+        const st = (this.rflags & FLAG_DF) ? -4 : 4;
+        const nLo = (dLo + st) | 0;
+        gprHi[7] = (dHi + (st < 0 ? -1 : 0) + ((nLo >>> 0) < (dLo >>> 0) ? 1 : 0)) | 0;
+        gprLo[7] = nLo;
+        return mem.smcHit;
+      }
+      case OP_LODSD: {
+        const sLo = gprLo[6], sHi = gprHi[6];
+        gprLo[0] = mem.read32(sLo, sHi) | 0;
+        gprHi[0] = 0;
+        const st = (this.rflags & FLAG_DF) ? -4 : 4;
+        const nLo = (sLo + st) | 0;
+        gprHi[6] = (sHi + (st < 0 ? -1 : 0) + ((nLo >>> 0) < (sLo >>> 0) ? 1 : 0)) | 0;
+        gprLo[6] = nLo;
+        return 0;
+      }
       default:
         return 0;
     }
@@ -1777,6 +1874,107 @@ export class Cpu {
     lo[other] += n;
     lo[ptr] += n;
     return n * 9;
+  }
+
+  // Complement to _scanEqualBytes: batch a counted forward copy of non-sentinel bytes in plain RAM.
+  // Entry is on fallthrough (!taken) of CMP byteReg, imm / JE inside:
+  //   loadSlot:   MOVZX rByte, [rSrc]; INC rSrc; CMP rByte, imm; JE skipSlot
+  //   copySlot:   MOV [rDst], rByte8; INC rDst; JMP incCntSlot
+  //   incCntSlot: INC rCnt; JMP headSlot
+  //   headSlot:   CMP rCnt, rLim; JGE exit (fallthrough -> loadSlot)
+  // Every batched iteration advances copySlot -> incCntSlot -> headSlot -> loadSlot (11 instr)
+  // and stops before a sentinel, page boundary, counter limit, or code-page hazard.
+  _copyNonSentinelBytes(load, copy, budget) {
+    const c = this.decodeCache;
+    const ops = c.ops, l = c.bStartBase[load], cp = c.bStartBase[copy];
+    if (c.bCount[load] !== 3 || ops[l] !== OP_MOVZX_R64_M8 ||
+        ops[l + 8] !== OP_INC_R64 || ops[l + 16] !== OP_CMP64_RI_JCC ||
+        ((ops[l + 1] >>> 18) & 31) !== (EA_BASE_DISP << 2) || ops[l + 2] !== 0 ||
+        c.bCount[copy] !== 3 || ops[cp] !== OP_MOV_M8_R8 ||
+        ((ops[cp + 1] >>> 18) & 31) !== (EA_BASE_DISP << 2) || ops[cp + 2] !== 0 ||
+        ops[cp + 8] !== OP_INC_R64 || ops[cp + 16] !== OP_JMP_REL) return 0;
+
+    const gen = c.chainGen;
+    const incSlot = c.bTakenSlot[copy];
+    if (incSlot < 0 || !c.bValid[load] || !c.bValid[copy] || !c.bValid[incSlot] ||
+        c.bFallSlot[load] !== copy || c.bFallGen[load] !== gen || c.bSlotVer[copy] !== c.bFallVer[load] ||
+        c.bTakenGen[copy] !== gen || c.bSlotVer[incSlot] !== c.bTakenVer[copy]) return 0;
+
+    const ib = c.bStartBase[incSlot];
+    if (c.bCount[incSlot] !== 2 || ops[ib] !== OP_INC_R64 || ops[ib + 8] !== OP_JMP_REL) return 0;
+    const head = c.bTakenSlot[incSlot];
+    if (head < 0 || !c.bValid[head] ||
+        c.bTakenGen[incSlot] !== gen || c.bSlotVer[head] !== c.bTakenVer[incSlot] ||
+        c.bFallSlot[head] !== load || c.bFallGen[head] !== gen || c.bSlotVer[load] !== c.bFallVer[head]) return 0;
+
+    const h = c.bStartBase[head];
+    if (c.bCount[head] !== 1 || ops[h] !== OP_CMP64_RR_JCC || ((ops[h + 1] >>> 24) & 15) !== 13) return 0;
+
+    const byteReg = ops[l + 1] & 15;
+    const srcReg = (ops[l + 1] >>> 8) & 15;
+    const dstReg = (ops[cp + 1] >>> 8) & 15;
+    const cntReg = ops[ib + 1] & 15;
+    const limReg = (ops[h + 1] >>> 4) & 15;
+    // Reject AH/CH/DH/BH encoding (hasRex === 0 && src in 4..7)
+    if (((ops[cp + 1] >>> 23) & 1) === 0 && byteReg >= 4 && byteReg <= 7) return 0;
+    if ((ops[cp + 1] & 15) !== byteReg || (ops[l + 9] & 15) !== srcReg ||
+        (ops[l + 17] & 15) !== byteReg || (ops[cp + 9] & 15) !== dstReg ||
+        (ops[h + 1] & 15) !== cntReg) return 0;
+    if (byteReg === srcReg || byteReg === dstReg || byteReg === cntReg || byteReg === limReg ||
+        srcReg === dstReg || srcReg === cntReg || srcReg === limReg ||
+        dstReg === cntReg || dstReg === limReg || cntReg === limReg) return 0;
+
+    const sentinel = ops[l + 19];
+    if (sentinel < 0 || sentinel > 255) return 0;
+
+    const lo = this.gprLo, hi = this.gprHi;
+    if (hi[cntReg] !== 0 || hi[limReg] !== 0 || lo[cntReg] < 0 || lo[limReg] <= 0) return 0;
+    const remIter = lo[limReg] - lo[cntReg] - 1;
+    if (remIter <= 0) return 0;
+
+    const sLo = lo[srcReg], sHi = hi[srcReg], sPage = sLo >>> 12;
+    const dLo = lo[dstReg], dHi = hi[dstReg], dPage = dLo >>> 12;
+    const mem = this.mem;
+    const sIdx = (Math.imul(sHi, 31) ^ sPage) & 4095;
+    const dIdx = (Math.imul(dHi, 31) ^ dPage) & 4095;
+    if (mem.tlbTagLo[sIdx] !== sPage || mem.tlbTagHi[sIdx] !== sHi || !(mem.tlbFlags[sIdx] & 4)) return 0;
+    if (mem.tlbTagLo[dIdx] !== dPage || mem.tlbTagHi[dIdx] !== dHi || !(mem.tlbFlags[dIdx] & 4)) return 0;
+
+    const dPhysPage = mem.tlbPhysLo[dIdx] >>> 12;
+    if (mem.codePages[dPhysPage] !== 0) return 0;
+
+    const max = Math.min(
+      Math.floor(budget / 11),
+      remIter,
+      4096 - (sLo & 4095),
+      4096 - (dLo & 4095),
+      0xffffffff - (sLo >>> 0),
+      0xffffffff - (dLo >>> 0),
+    );
+    if (max <= 0) return 0;
+
+    const ram = mem.ram;
+    const sOff = (mem.tlbPhysLo[sIdx] | (sLo & 4095)) >>> 0;
+    const dOff = (mem.tlbPhysLo[dIdx] | (dLo & 4095)) >>> 0;
+    // Bail out to scalar execution if source and destination byte ranges overlap
+    if (sOff < dOff + max && dOff < sOff + max) return 0;
+    let curB = lo[byteReg] & 0xff;
+    let n = 0;
+    while (n < max) {
+      const nextB = ram[sOff + n];
+      if (nextB === sentinel) break;
+      ram[dOff + n] = curB;
+      curB = nextB;
+      n++;
+    }
+    if (n === 0) return 0;
+
+    lo[byteReg] = curB;
+    hi[byteReg] = 0;
+    lo[srcReg] = (sLo + n) | 0;
+    lo[dstReg] = (dLo + n) | 0;
+    lo[cntReg] = (lo[cntReg] + n) | 0;
+    return n * 11;
   }
 
   // Batch a counted forward skip of equal 64-bit qwords in plain RAM.
@@ -2149,6 +2347,11 @@ export class Cpu {
             gprLo[dst] = imm; gprHi[dst] = imm < 0 ? -1 : 0;
             break;
           }
+          case OP_MOV_R64_IMM64: {
+            const dst = packed & 15;
+            gprLo[dst] = ops[base + 3]; gprHi[dst] = ops[base + 4];
+            break;
+          }
           case OP_MOV_R32_IMM32: {
             const dst = packed & 15;
             gprLo[dst] = ops[base + 3]; gprHi[dst] = 0;
@@ -2355,11 +2558,14 @@ export class Cpu {
             }
             const off = eaLo & 0xfff;
             let v;
-            if (off <= 4092 && (off & 3) === 0) {
+            if (off <= 4092) {
               const vp = eaLo >>> 12;
               const tIdx = (Math.imul(eaHi, 31) ^ vp) & 4095;
               if (tlbTagLo[tIdx] === vp && tlbTagHi[tIdx] === eaHi && (tlbFlags[tIdx] & 4)) {
-                v = ram32[(tlbPhysLo[tIdx] | off) >>> 2];
+                const physLo = tlbPhysLo[tIdx] | off;
+                v = (off & 3) === 0
+                  ? ram32[physLo >>> 2]
+                  : ((ram[physLo] | (ram[physLo + 1] << 8) | (ram[physLo + 2] << 16) | (ram[physLo + 3] << 24)) | 0);
               } else {
                 v = this._coldRead32(eaLo, eaHi, ops[base + 6], curRipHi, executed, lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
               }
@@ -2373,6 +2579,7 @@ export class Cpu {
 
           case OP_MOV_M32_R32: {
             const src = packed & 15, disp = ops[base + 2];
+            const val = gprLo[src];
             let eaLo, eaHi;
             if (((packed >>> 18) & 31) === (EA_BASE_DISP << 2)) {
               const b = (packed >>> 8) & 15;
@@ -2385,18 +2592,25 @@ export class Cpu {
             }
             const off = eaLo & 0xfff;
             let smc = 0;
-            if (off <= 4092 && (off & 3) === 0) {
+            if (off <= 4092) {
               const vp = eaLo >>> 12;
               const tIdx = (Math.imul(eaHi, 31) ^ vp) & 4095;
               if (tlbTagLo[tIdx] === vp && tlbTagHi[tIdx] === eaHi && (tlbFlags[tIdx] & 4)) {
                 const physLo = tlbPhysLo[tIdx] | off;
-                ram32[physLo >>> 2] = gprLo[src];
+                if ((off & 3) === 0) {
+                  ram32[physLo >>> 2] = val;
+                } else {
+                  ram[physLo] = val & 0xff;
+                  ram[physLo + 1] = (val >>> 8) & 0xff;
+                  ram[physLo + 2] = (val >>> 16) & 0xff;
+                  ram[physLo + 3] = (val >>> 24) & 0xff;
+                }
                 if (codePages[physLo >>> 12]) { mem._notifyWrite(physLo); mem.smcHit = 0; smc = 1; }
               } else {
-                smc = this._coldWrite32(eaLo, eaHi, gprLo[src], ops[base + 6], curRipHi, executed, lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+                smc = this._coldWrite32(eaLo, eaHi, val, ops[base + 6], curRipHi, executed, lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
               }
             } else {
-              smc = this._coldWrite32(eaLo, eaHi, gprLo[src], ops[base + 6], curRipHi, executed, lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
+              smc = this._coldWrite32(eaLo, eaHi, val, ops[base + 6], curRipHi, executed, lfOp, lfALo, lfAHi, lfBLo, lfBHi, lfResLo, lfResHi, lfCin);
             }
             if (smc) {
               const nLo = (ops[base + 6] + ops[base + 5]) | 0;
@@ -2729,6 +2943,25 @@ export class Cpu {
             break;
           }
 
+          case OP_RDTSC: {
+            const vNs = vTimeStartNs + executed * nsPerInstr;
+            const offBig = this.tscOffset;
+            if (offBig >= 0n && offBig < 4_000_000_000_000_000n && vNs < 4_000_000_000_000_000) {
+              const t = Number(offBig) + Math.floor(vNs);
+              gprLo[0] = t | 0;
+              gprHi[0] = 0;
+              gprLo[2] = Math.floor(t / 4294967296) | 0;
+              gprHi[2] = 0;
+            } else {
+              const tsc = offBig + BigInt(Math.floor(vNs));
+              gprLo[0] = Number(tsc & 0xffffffffn) | 0;
+              gprHi[0] = 0;
+              gprLo[2] = Number((tsc >> 32n) & 0xffffffffn) | 0;
+              gprHi[2] = 0;
+            }
+            break;
+          }
+
           case OP_X87: {
             const isMem = (packed & 1) !== 0;
             if (ops[base + 7] !== 0 && lfOp !== LF_NONE) {
@@ -2737,8 +2970,16 @@ export class Cpu {
             }
             let eaLo = 0, eaHi = 0;
             if (isMem) {
-              this._calcEaCached(packed, ops[base + 2], (ops[base + 6] + ops[base + 5]) | 0, curRipHi);
-              eaLo = this._ea[0]; eaHi = this._ea[1];
+              const disp = ops[base + 2];
+              if (((packed >>> 18) & 31) === (EA_BASE_DISP << 2)) {
+                const b = (packed >>> 8) & 15;
+                const bLo = gprLo[b], bHi = gprHi[b];
+                eaLo = (bLo + disp) | 0;
+                eaHi = disp === 0 ? bHi : ((bHi + (disp < 0 ? -1 : 0) + ((eaLo >>> 0) < (bLo >>> 0) ? 1 : 0)) | 0);
+              } else {
+                this._calcEaCached(packed, disp, (ops[base + 6] + ops[base + 5]) | 0, curRipHi);
+                eaLo = this._ea[0]; eaHi = this._ea[1];
+              }
               this._burstFaultRipLo = ops[base + 6]; this._burstFaultRipHi = curRipHi; this._burstExecuted = executed;
             }
             execX87(this, ops[base + 4], ops[base + 3], eaLo, eaHi, isMem);
@@ -2973,10 +3214,30 @@ export class Cpu {
               if (executed < maxSteps) {
                 const curGen = cache.chainGen;
                 let fSlot = bFallSlot[curSlot];
+                let curOk = 1;
                 if (fSlot < 0 || bFallGen[curSlot] !== curGen || bSlotVer[fSlot] !== bFallVer[curSlot]) {
+                  const curVer = bSlotVer[curSlot];
                   fSlot = this._linkFall(curSlot, fLo, fHi, curGen);
+                  curOk = (cache.chainGen === curGen && bValid[curSlot] !== 0 && bSlotVer[curSlot] === curVer) ? 1 : 0;
                 }
                 if (fSlot >= 0) {
+                  if (cc === 4 && curOk !== 0 && cache.bBatchKind[curSlot] === 1 && executed + 11 <= maxSteps) {
+                    const skipped = this._copyNonSentinelBytes(curSlot, fSlot, maxSteps - executed);
+                    if (skipped > 0) {
+                      executed += skipped;
+                      const bReg = ops[bStartBase[curSlot] + 1] & 15;
+                      const cVal = gprLo[bReg];
+                      const immVal = ops[base + 3];
+                      lfOp = LF_SUB64; lfCin = 0;
+                      lfALo = cVal; lfAHi = 0;
+                      lfBLo = immVal; lfBHi = immVal < 0 ? -1 : 0;
+                      lfResLo = (cVal - immVal) | 0;
+                      lfResHi = ((cVal >>> 0) < (immVal >>> 0) ? -1 : 0) - lfBHi;
+                      if (executed === maxSteps) {
+                        this.ripLo = fLo; this.ripHi = fHi; curSlot = -1; break inner;
+                      }
+                    }
+                  }
                   curSlot = fSlot; curRipHi = fHi; base = bStartBase[fSlot]; endBase = bEndBase[fSlot];
                   continue inner;
                 }
@@ -3007,7 +3268,9 @@ export class Cpu {
             const tLo = gprLo[src], tHi = gprHi[src];
             executed++;
             if (executed < maxSteps) {
-              const idx = (Math.imul(tLo ^ Math.imul(tHi, 0x9e3779b1), 0x45d9f3b) >>> 19) & BLOCK_TABLE_MASK;
+              let h = Math.imul(tLo ^ Math.imul(tHi, 0x9e3779b1), 0x45d9f3b);
+              h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+              const idx = (h >>> 18) & BLOCK_TABLE_MASK;
               if (bValid[idx] !== 0 && bRipLo[idx] === tLo && bRipHi[idx] === tHi && bMapEpoch[idx] === mem.mapEpoch &&
                   pageEpoch[bPhysP1[idx]] === bEpoch1[idx] && (bPhysP2[idx] < 0 || pageEpoch[bPhysP2[idx]] === bEpoch2[idx])) {
                 curSlot = idx; curRipHi = tHi; base = bStartBase[idx]; endBase = bEndBase[idx];
@@ -3081,7 +3344,9 @@ export class Cpu {
             gprLo[4] = nLo; gprHi[4] = (hi + ((nLo >>> 0) < (lo >>> 0) ? 1 : 0)) | 0;
             executed++;
             if (executed < maxSteps) {
-              const idx = (Math.imul(rLo ^ Math.imul(rHi, 0x9e3779b1), 0x45d9f3b) >>> 19) & BLOCK_TABLE_MASK;
+              let h = Math.imul(rLo ^ Math.imul(rHi, 0x9e3779b1), 0x45d9f3b);
+              h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+              const idx = (h >>> 18) & BLOCK_TABLE_MASK;
               if (bValid[idx] !== 0 && bRipLo[idx] === rLo && bRipHi[idx] === rHi && bMapEpoch[idx] === mem.mapEpoch &&
                   pageEpoch[bPhysP1[idx]] === bEpoch1[idx] && (bPhysP2[idx] < 0 || pageEpoch[bPhysP2[idx]] === bEpoch2[idx])) {
                 curSlot = idx; curRipHi = rHi; base = bStartBase[idx]; endBase = bEndBase[idx];
